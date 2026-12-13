@@ -159,7 +159,18 @@ fn require_config(args: &[String], stderr: &mut dyn Write) -> ConfigResult {
         );
         return ConfigResult::Exit(2);
     };
-    match resolve_config(config_path) {
+    // Opt-in phase instrumentation (SLOPGATE_PERF_DIAG=1): stderr timing lines,
+    // behavior-neutral, used by the performance work loop.
+    let perf_diag = std::env::var_os("SLOPGATE_PERF_DIAG").is_some();
+    let config_started = std::time::Instant::now();
+    let resolved = resolve_config(config_path);
+    if perf_diag {
+        eprintln!(
+            "SLOPGATE_PERF config_resolve_ms={:.3}",
+            config_started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    match resolved {
         Ok(config) => match slopgate_core::gate::validate_registry(&config, CHECKERS) {
             Ok(()) => ConfigResult::Ok(Box::new(config)),
             Err(errors) => {
