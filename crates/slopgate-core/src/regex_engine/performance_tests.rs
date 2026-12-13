@@ -55,7 +55,12 @@ fn optimized_matchers_preserve_all_shipped_canaries() {
         .flatten()
         .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().values().flatten().cloned());
+    patterns.extend(
+        crate::rules::packs::stack_packs()
+            .values()
+            .flatten()
+            .cloned(),
+    );
     patterns.extend(
         crate::rules::packs::ux_packs()
             .values()
@@ -112,7 +117,12 @@ fn file_prefilter_has_no_false_negatives_for_shipped_canaries() {
         .flatten()
         .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().values().flatten().cloned());
+    patterns.extend(
+        crate::rules::packs::stack_packs()
+            .values()
+            .flatten()
+            .cloned(),
+    );
     patterns.extend(
         crate::rules::packs::ux_packs()
             .values()

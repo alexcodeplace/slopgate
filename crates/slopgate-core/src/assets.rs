@@ -25,9 +25,7 @@ static ENGINE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// resolution (config, discovery, checkers) pays the current_exe/canonicalize
 /// walk-up cost exactly once per process.
 pub fn engine_root() -> PathBuf {
-    ENGINE_ROOT
-        .get_or_init(resolve_engine_root)
-        .clone()
+    ENGINE_ROOT.get_or_init(resolve_engine_root).clone()
 }
 
 fn resolve_engine_root() -> PathBuf {

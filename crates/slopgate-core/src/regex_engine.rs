@@ -20,12 +20,16 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 /// (config validation compiles patterns, then scanning compiles them again).
 const COMPILE_CACHE_LIMIT: usize = 512;
 
-static FANCY_CACHE: LazyLock<Mutex<HashMap<(String, String), Arc<Regex>>>> =
+// Type aliases keep the cache statics readable and clippy-clean
+// (type_complexity fires on the raw nested-generic spellings).
+type FancyCache = HashMap<(String, String), Arc<Regex>>;
+type LiteralProofCache = HashMap<(String, bool), Arc<Vec<NecessaryLiteral>>>;
+type MatcherCache = HashMap<(String, String), Arc<Matcher>>;
+
+static FANCY_CACHE: LazyLock<Mutex<FancyCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LITERALS_CACHE: LazyLock<Mutex<LiteralProofCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static LITERALS_CACHE: LazyLock<Mutex<HashMap<(String, bool), Arc<Vec<NecessaryLiteral>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static MATCHER_CACHE: LazyLock<Mutex<HashMap<(String, String), Arc<Matcher>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MATCHER_CACHE: LazyLock<Mutex<MatcherCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Linear-time matching is preferred. Compatibility features retain an explicit
 /// work limit and a proven necessary-literal prefilter, never a rule-ID shortcut.
@@ -46,8 +50,9 @@ pub(crate) enum Matcher {
 /// Literal proofs need no regex engine unless Unicode case folding is required.
 /// Keep the folding engine identical to the original prefilter; ASCII-only
 /// comparisons would miss, for example, Kelvin sign / K equivalence.
+/// Crate-visible because the `pub(crate)` `Matcher` variants expose it.
 #[derive(Debug)]
-enum NecessaryLiteral {
+pub(crate) enum NecessaryLiteral {
     Exact(String),
     Folded(regex::Regex),
 }
@@ -532,8 +537,7 @@ fn scan_one_file(
         }
         // Amortize the extra whole-file search over multiline inputs. Read
         // and size-limit checks above still run even if no rule can match.
-        if cp.re.should_prefilter_file(lines.len(), file_count)
-            && !cp.re.may_match_file(&contents)
+        if cp.re.should_prefilter_file(lines.len(), file_count) && !cp.re.may_match_file(&contents)
         {
             continue;
         }
@@ -642,9 +646,7 @@ pub fn scan_regex_checked(
         }
         total_hits = total_hits.saturating_add(outcome.hit_count);
         excerpt_bytes = excerpt_bytes.saturating_add(outcome.excerpt_bytes);
-        if total_hits > crate::protocol::MAX_DIAGNOSTICS
-            || excerpt_bytes > 16 * 1024 * 1024
-        {
+        if total_hits > crate::protocol::MAX_DIAGNOSTICS || excerpt_bytes > 16 * 1024 * 1024 {
             return Err(vec![
                 "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".into(),
             ]);
