@@ -51,14 +51,15 @@ fn literal_prefilters_equal_the_original_regex_search() {
 #[test]
 fn optimized_matchers_preserve_all_shipped_canaries() {
     let mut patterns: Vec<Pattern> = crate::rules::packs::baseline_packs()
-        .into_values()
+        .values()
         .flatten()
+        .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().into_values().flatten());
+    patterns.extend(crate::rules::packs::stack_packs().values().flatten().cloned());
     patterns.extend(
         crate::rules::packs::ux_packs()
-            .into_values()
-            .flat_map(|pack| pack.regex),
+            .values()
+            .flat_map(|pack| pack.regex.clone()),
     );
     for pattern in patterns {
         let flags = pattern.flags.as_deref().unwrap_or("");
@@ -107,14 +108,15 @@ fn literal_proofs_preserve_scoped_flags_and_optional_branches() {
 #[test]
 fn file_prefilter_has_no_false_negatives_for_shipped_canaries() {
     let mut patterns: Vec<Pattern> = crate::rules::packs::baseline_packs()
-        .into_values()
+        .values()
         .flatten()
+        .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().into_values().flatten());
+    patterns.extend(crate::rules::packs::stack_packs().values().flatten().cloned());
     patterns.extend(
         crate::rules::packs::ux_packs()
-            .into_values()
-            .flat_map(|pack| pack.regex),
+            .values()
+            .flat_map(|pack| pack.regex.clone()),
     );
     for pattern in patterns {
         let matcher =
@@ -235,7 +237,7 @@ fn linear_file_prefilter_preserves_anchors_flags_and_optional_literals() {
             // is not an oracle for the original scanner's linear branch.
             let Matcher::Linear {
                 regex: original, ..
-            } = &matcher
+            } = &*matcher
             else {
                 panic!("fixture must use the original linear engine: {expression}");
             };
@@ -261,7 +263,7 @@ fn linear_file_prefilter_preserves_anchors_flags_and_optional_literals() {
 #[test]
 fn linear_prefilters_are_lazy_and_amortized() {
     let matcher = compile_matcher("needle", "i").unwrap();
-    let Matcher::Linear { necessary, .. } = &matcher else {
+    let Matcher::Linear { necessary, .. } = &*matcher else {
         panic!("fixture must use the linear engine");
     };
     assert!(necessary.get().is_none());

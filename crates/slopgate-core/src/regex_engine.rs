@@ -9,21 +9,37 @@ use fancy_regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+/// Process-local memoization of expensive, deterministic compile artifacts.
+/// Both engines are pure functions of their inputs, so a cache hit returns
+/// exactly what a rebuild would produce; matching semantics cannot change.
+/// The limit bounds memory for adversarial project rule packs. A fresh CLI
+/// process starts with empty caches, so this is not a cross-run result cache
+/// (SG-PERF-002): it only removes duplicate work within one invocation
+/// (config validation compiles patterns, then scanning compiles them again).
+const COMPILE_CACHE_LIMIT: usize = 512;
+
+static FANCY_CACHE: LazyLock<Mutex<HashMap<(String, String), Arc<Regex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static LITERALS_CACHE: LazyLock<Mutex<HashMap<(String, bool), Arc<Vec<NecessaryLiteral>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MATCHER_CACHE: LazyLock<Mutex<HashMap<(String, String), Arc<Matcher>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Linear-time matching is preferred. Compatibility features retain an explicit
 /// work limit and a proven necessary-literal prefilter, never a rule-ID shortcut.
 #[derive(Debug)]
-enum Matcher {
+pub(crate) enum Matcher {
     Linear {
         regex: regex::Regex,
         body: String,
         casei: bool,
-        necessary: OnceLock<Vec<NecessaryLiteral>>,
+        necessary: OnceLock<Arc<Vec<NecessaryLiteral>>>,
     },
     Compatibility {
-        regex: Regex,
-        necessary: Vec<NecessaryLiteral>,
+        regex: Arc<Regex>,
+        necessary: Arc<Vec<NecessaryLiteral>>,
     },
 }
 
@@ -132,7 +148,7 @@ fn mandatory_literals(expr: &fancy_regex::Expr) -> Option<Vec<(String, bool)>> {
     }
 }
 
-fn compile_necessary_literals(body: &str, casei: bool) -> Vec<NecessaryLiteral> {
+fn compile_necessary_literals_uncached(body: &str, casei: bool) -> Vec<NecessaryLiteral> {
     let parse_body = if casei {
         format!("(?i:{body})")
     } else {
@@ -152,7 +168,41 @@ fn compile_necessary_literals(body: &str, casei: bool) -> Vec<NecessaryLiteral> 
         .collect()
 }
 
-fn compile_matcher(pattern: &str, flags: &str) -> Result<Matcher, String> {
+/// Memoized literal-proof construction: deterministic in (body, casei), so
+/// repeat compiles of the same expression share one parse-tree walk.
+fn compile_necessary_literals(body: &str, casei: bool) -> Arc<Vec<NecessaryLiteral>> {
+    let key = (body.to_string(), casei);
+    if let Some(hit) = LITERALS_CACHE.lock().expect("literals cache").get(&key) {
+        return hit.clone();
+    }
+    let computed: Arc<Vec<NecessaryLiteral>> =
+        Arc::new(compile_necessary_literals_uncached(body, casei));
+    let mut cache = LITERALS_CACHE.lock().expect("literals cache");
+    if cache.len() < COMPILE_CACHE_LIMIT {
+        cache.insert(key, computed.clone());
+    }
+    computed
+}
+
+/// Compile one rule pattern with the linear-first / compatibility-fallback
+/// engine choice. Memoized per (pattern, flags): the result is deterministic,
+/// so configuration validation and the scan share one compiled artifact
+/// instead of paying for it twice. Public so validation accepts exactly what
+/// the scanner can execute (SG-RULE-001 engine policy).
+pub(crate) fn compile_matcher(pattern: &str, flags: &str) -> Result<Arc<Matcher>, String> {
+    let key = (pattern.to_string(), flags.to_string());
+    if let Some(hit) = MATCHER_CACHE.lock().expect("matcher cache").get(&key) {
+        return Ok(hit.clone());
+    }
+    let matcher = Arc::new(build_matcher(pattern, flags)?);
+    let mut cache = MATCHER_CACHE.lock().expect("matcher cache");
+    if cache.len() < COMPILE_CACHE_LIMIT {
+        cache.insert(key, matcher.clone());
+    }
+    Ok(matcher)
+}
+
+fn build_matcher(pattern: &str, flags: &str) -> Result<Matcher, String> {
     let body = normalized_pattern(pattern, flags)?;
     let mut linear = regex::RegexBuilder::new(&body);
     linear
@@ -231,7 +281,7 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 struct CompiledPattern<'a> {
     pattern: &'a Pattern,
-    re: Matcher,
+    re: Arc<Matcher>,
     include: CompiledGlobs,
     exclude: CompiledGlobs,
 }
@@ -366,7 +416,13 @@ fn translate_js_unicode_escapes(pattern: &str) -> String {
 }
 
 /// Compile a rule regex for line-by-line scanning (never stateful). Never panics.
-pub fn compile_line_regex(pattern: &str, flags: &str) -> Result<Regex, String> {
+/// Memoized per (pattern, flags): the fancy build is deterministic, so the
+/// config-validation compile and the later scan compile share one build.
+pub fn compile_line_regex(pattern: &str, flags: &str) -> Result<Arc<Regex>, String> {
+    let key = (pattern.to_string(), flags.to_string());
+    if let Some(hit) = FANCY_CACHE.lock().expect("compile cache").get(&key) {
+        return Ok(hit.clone());
+    }
     let body = normalized_pattern(pattern, flags)?;
     let mut builder = RegexBuilder::new(&body);
     builder
@@ -375,7 +431,12 @@ pub fn compile_line_regex(pattern: &str, flags: &str) -> Result<Regex, String> {
         .dot_matches_new_line(flags.contains('s'))
         .multi_line(flags.contains('m'))
         .backtrack_limit(1_000_000);
-    builder.build().map_err(|error| error.to_string())
+    let regex: Arc<Regex> = Arc::new(builder.build().map_err(|error| error.to_string())?);
+    let mut cache = FANCY_CACHE.lock().expect("compile cache");
+    if cache.len() < COMPILE_CACHE_LIMIT {
+        cache.insert(key, regex.clone());
+    }
+    Ok(regex)
 }
 
 #[cfg(test)]
@@ -398,7 +459,114 @@ fn violation_text(line: &str) -> String {
         .collect()
 }
 
-/// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`.
+/// Outcome of scanning one file in pass 1. All diagnostics are pre-formatted
+/// so the ordered merge reproduces single-threaded output exactly.
+struct FileScanOutcome {
+    /// Formatted "source {file:?}: …" diagnostic; accumulated in file order.
+    read_error: Option<String>,
+    /// Formatted "rule {id} at {file:?}:{line}: …" diagnostic; masks everything
+    /// else, exactly like the original immediate return.
+    match_error: Option<String>,
+    /// (compiled-pattern index → line hits) for rules that hit in this file.
+    hits: Vec<(usize, Vec<LineHit>)>,
+    hit_count: usize,
+    excerpt_bytes: usize,
+}
+
+/// Scan one file exactly as the sequential loop did: read + size limits, then
+/// per-rule glob/prefilter gating and per-line matching with local hit
+/// accounting. Pure function of (file, compiled rules): safe to run on worker
+/// threads; determinism is restored by the ordered merge in the caller.
+fn scan_one_file(
+    repo_root: &str,
+    file: &str,
+    file_count: usize,
+    compiled: &[CompiledPattern<'_>],
+) -> FileScanOutcome {
+    let mut outcome = FileScanOutcome {
+        read_error: None,
+        match_error: None,
+        hits: Vec::new(),
+        hit_count: 0,
+        excerpt_bytes: 0,
+    };
+    let path = Path::new(repo_root).join(file);
+    let read = (|| -> Result<String, String> {
+        let handle = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        handle
+            .take(MAX_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_SOURCE_BYTES {
+            return Err("source exceeds 16 MiB regex scan limit".into());
+        }
+        String::from_utf8(bytes).map_err(|error| error.to_string())
+    })();
+    let contents = match read {
+        Ok(content) => content,
+        Err(error) => {
+            outcome.read_error = Some(format!("source {file:?}: {error}"));
+            return outcome;
+        }
+    };
+    if contents.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
+        outcome.read_error = Some(format!(
+            "source {file:?}: line exceeds 1 MiB regex scan limit"
+        ));
+        return outcome;
+    }
+    let lines: Vec<&str> = contents.split('\n').collect();
+    let is_test_file = crate::enumerate::is_test_file(file);
+
+    for (rule_index, cp) in compiled.iter().enumerate() {
+        let p = cp.pattern;
+        if is_test_file && !p.scan_test_files.unwrap_or(false) {
+            continue;
+        }
+        if !cp.include.is_empty() && !cp.include.is_match(file) {
+            continue;
+        }
+        if cp.exclude.is_match(file) {
+            continue;
+        }
+        // Amortize the extra whole-file search over multiline inputs. Read
+        // and size-limit checks above still run even if no rule can match.
+        if cp.re.should_prefilter_file(lines.len(), file_count)
+            && !cp.re.may_match_file(&contents)
+        {
+            continue;
+        }
+
+        let mut per_file: Vec<LineHit> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let matched = match cp.re.is_match(line) {
+                Ok(matched) => matched,
+                Err(error) => {
+                    outcome.match_error =
+                        Some(format!("rule {} at {file:?}:{}: {error}", p.id, i + 1));
+                    return outcome;
+                }
+            };
+            if matched {
+                outcome.hit_count += 1;
+                outcome.excerpt_bytes = outcome.excerpt_bytes.saturating_add(line.len());
+                per_file.push(LineHit {
+                    line: (i + 1) as u32,
+                    text: (*line).to_string(),
+                });
+            }
+        }
+        if !per_file.is_empty() {
+            outcome.hits.push((rule_index, per_file));
+        }
+    }
+    outcome
+}
+
+/// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`. Per-file
+/// work may run across machine parallelism for larger selections; the ordered
+/// merge reproduces single-threaded output exactly (SG-PERF-001 determinism).
 pub fn scan_regex_checked(
     config: &ResolvedConfig,
     files: &[String],
@@ -431,92 +599,60 @@ pub fn scan_regex_checked(
         return Ok(vec![]);
     }
 
-    // pass 1: one read per file; hits per pattern id → file → line hits
+    // pass 1: one read per file; hits per pattern id → file → line hits.
+    // CPU-bound per-file work is distributed across machine parallelism for
+    // larger selections; the ordered merge below reproduces the original
+    // single-threaded diagnostics, ordering and limits exactly. Small
+    // selections stay sequential so thread-spawn cost never dominates a
+    // tiny scan. Concurrency is bounded by the machine's parallelism and is
+    // joined before any nested checker scheduling (SG-PERF-001).
+    let workers = if files.len() >= 32 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(files.len())
+    } else {
+        1
+    };
+    let outcomes: Vec<FileScanOutcome> = if workers > 1 {
+        crate::checkers::shared::map_limit(files, workers, |file| {
+            scan_one_file(&config.repo_root, file, files.len(), &compiled)
+        })
+    } else {
+        files
+            .iter()
+            .map(|file| scan_one_file(&config.repo_root, file, files.len(), &compiled))
+            .collect()
+    };
+
     let mut hits: HashMap<&str, HashMap<&str, Vec<LineHit>>> = HashMap::new();
     let mut total_hits = 0usize;
     let mut excerpt_bytes = 0usize;
-    for file in files {
-        let path = Path::new(&config.repo_root).join(file);
-        let read = (|| -> Result<String, String> {
-            let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
-            let mut bytes = Vec::new();
-            file.take(MAX_SOURCE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| error.to_string())?;
-            if bytes.len() as u64 > MAX_SOURCE_BYTES {
-                return Err("source exceeds 16 MiB regex scan limit".into());
-            }
-            String::from_utf8(bytes).map_err(|error| error.to_string())
-        })();
-        let contents = match read {
-            Ok(content) => content,
-            Err(error) => {
-                errors.push(format!("source {file:?}: {error}"));
-                continue;
-            }
-        };
-        if contents.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
-            errors.push(format!(
-                "source {file:?}: line exceeds 1 MiB regex scan limit"
-            ));
+    for (file, outcome) in files.iter().zip(outcomes) {
+        // Diagnostics precedence is identical to the sequential loop: a match
+        // error masks everything (immediate return), read errors accumulate in
+        // file order, and the finding/excerpt limits trigger on the first file
+        // whose cumulative contribution crosses them.
+        if let Some(error) = outcome.match_error {
+            return Err(vec![error]);
+        }
+        if let Some(error) = outcome.read_error {
+            errors.push(error);
             continue;
         }
-        let lines: Vec<&str> = contents.split('\n').collect();
-        let is_test_file = crate::enumerate::is_test_file(file);
-
-        for cp in &compiled {
-            let p = cp.pattern;
-            if is_test_file && !p.scan_test_files.unwrap_or(false) {
-                continue;
-            }
-            if !cp.include.is_empty() && !cp.include.is_match(file) {
-                continue;
-            }
-            if cp.exclude.is_match(file) {
-                continue;
-            }
-            // Amortize the extra whole-file search over multiline inputs. Read
-            // and size-limit checks above still run even if no rule can match.
-            if cp.re.should_prefilter_file(lines.len(), files.len())
-                && !cp.re.may_match_file(&contents)
-            {
-                continue;
-            }
-
-            let mut per_file: Vec<LineHit> = Vec::new();
-            for (i, line) in lines.iter().enumerate() {
-                let matched = match cp.re.is_match(line) {
-                    Ok(matched) => matched,
-                    Err(error) => {
-                        return Err(vec![format!(
-                            "rule {} at {file:?}:{}: {error}",
-                            p.id,
-                            i + 1
-                        )]);
-                    }
-                };
-                if matched {
-                    total_hits += 1;
-                    excerpt_bytes = excerpt_bytes.saturating_add(line.len());
-                    if total_hits > crate::protocol::MAX_DIAGNOSTICS
-                        || excerpt_bytes > 16 * 1024 * 1024
-                    {
-                        return Err(vec![
-                            "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit"
-                                .into(),
-                        ]);
-                    }
-                    per_file.push(LineHit {
-                        line: (i + 1) as u32,
-                        text: (*line).to_string(),
-                    });
-                }
-            }
-            if !per_file.is_empty() {
-                hits.entry(&p.id)
-                    .or_default()
-                    .insert(file.as_str(), per_file);
-            }
+        total_hits = total_hits.saturating_add(outcome.hit_count);
+        excerpt_bytes = excerpt_bytes.saturating_add(outcome.excerpt_bytes);
+        if total_hits > crate::protocol::MAX_DIAGNOSTICS
+            || excerpt_bytes > 16 * 1024 * 1024
+        {
+            return Err(vec![
+                "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".into(),
+            ]);
+        }
+        for (rule_index, per_file) in outcome.hits {
+            hits.entry(compiled[rule_index].pattern.id.as_str())
+                .or_default()
+                .insert(file.as_str(), per_file);
         }
     }
 

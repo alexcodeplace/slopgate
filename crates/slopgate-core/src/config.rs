@@ -205,12 +205,16 @@ pub fn validate_pattern(p: &Pattern) -> Result<(), String> {
 }
 
 /// Validate a raw regex pattern + optional flags by compiling it through the SAME
-/// engine used for matching (`regex_engine::compile_line_regex` — fancy-regex with
-/// JS-compat translation). Validating with the strict `regex` crate wrongly rejected
-/// look-ahead patterns that both the matcher and JS `RegExp` accept (e.g. baseline
-/// `raw-rgb-color`'s `(?![^)]*var\()`).
+/// engine selection the scanner uses (`regex_engine::compile_matcher` — linear
+/// engine when compatible, bounded fancy-regex fallback otherwise). Validation
+/// therefore accepts exactly what scanning can execute, and both share one
+/// memoized compiled artifact per (pattern, flags). The former fancy-only check
+/// existed because strict-`regex`-crate validation wrongly rejected look-ahead
+/// patterns that both the matcher and JS `RegExp` accept (e.g. baseline
+/// `raw-rgb-color`'s `(?![^)]*var\()`); linear-first keeps that acceptance
+/// while removing a duplicate expensive build per pattern per invocation.
 pub fn validate_pattern_str(pattern: &str, flags: Option<&str>) -> Result<(), String> {
-    crate::regex_engine::compile_line_regex(pattern, flags.unwrap_or(""))
+    crate::regex_engine::compile_matcher(pattern, flags.unwrap_or(""))
         .map(|_| ())
         .map_err(|e| format!("slopgate: bad regex: {e}"))
 }

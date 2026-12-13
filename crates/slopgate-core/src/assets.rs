@@ -19,7 +19,18 @@ use std::path::{Path, PathBuf};
 ///      corrupt install (shipped `hooks/` missing); we fall back to the exe's own
 ///      directory — a real local path that fails *visibly* rather than a phantom
 ///      CI path that looks valid.
+static ENGINE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The executable path and shipped layout cannot change mid-run, so repeated
+/// resolution (config, discovery, checkers) pays the current_exe/canonicalize
+/// walk-up cost exactly once per process.
 pub fn engine_root() -> PathBuf {
+    ENGINE_ROOT
+        .get_or_init(resolve_engine_root)
+        .clone()
+}
+
+fn resolve_engine_root() -> PathBuf {
     if let Some(root) = std::env::var_os("SLOPGATE_ENGINE_ROOT") {
         return PathBuf::from(root);
     }

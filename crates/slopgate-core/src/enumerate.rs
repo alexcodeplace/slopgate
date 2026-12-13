@@ -127,13 +127,14 @@ pub fn list_source_files(
                     "-z",
                 ],
             )?;
-            let mut selected = Vec::new();
+            let mut candidates = Vec::new();
             for file in files {
                 if applicable(ctx, &file) {
-                    validate_source(&root, &file)?;
-                    selected.push(file);
+                    candidates.push(file);
                 }
             }
+            let mut selected = Vec::new();
+            validate_chunked(&root, &candidates, &mut selected)?;
             selected
         }
         EnumerateMode::Walk => {
@@ -148,6 +149,14 @@ pub fn list_source_files(
                         configured.display()
                     ));
                 }
+                // The walk itself stays sequential (deterministic entry order
+                // and in-order IO diagnostics). Only the per-entry filesystem
+                // validation is distributed, in chunks, so the first failing
+                // entry in walk order is still the reported one and the
+                // one-million-file bound is checked between chunks in the same
+                // order as the sequential loop.
+                const WALK_CHUNK: usize = 4096;
+                let mut chunk: Vec<String> = Vec::with_capacity(WALK_CHUNK);
                 for entry in WalkDir::new(configured).into_iter().filter_entry(|entry| {
                     !(entry.file_type().is_dir()
                         && entry
@@ -168,11 +177,20 @@ pub fn list_source_files(
                     if !applicable(ctx, &rel) {
                         continue;
                     }
-                    validate_source(&root, &rel)?;
-                    selected.push(rel);
-                    if selected.len() > 1_000_000 {
-                        return Err("source enumeration exceeds one million files".into());
+                    chunk.push(rel);
+                    if chunk.len() >= WALK_CHUNK {
+                        validate_chunked(&root, &chunk, &mut selected)?;
+                        chunk.clear();
+                        if selected.len() > 1_000_000 {
+                            return Err("source enumeration exceeds one million files".into());
+                        }
                     }
+                }
+                if !chunk.is_empty() {
+                    validate_chunked(&root, &chunk, &mut selected)?;
+                }
+                if selected.len() > 1_000_000 {
+                    return Err("source enumeration exceeds one million files".into());
                 }
             }
             selected
@@ -195,6 +213,37 @@ fn validate_source(root: &Path, rel: &str) -> Result<(), String> {
     }
     if !resolved.is_file() {
         return Err(format!("source {rel:?} is not a regular file"));
+    }
+    Ok(())
+}
+
+/// Validate discovered paths in bounded parallel chunks. Results are merged in
+/// input order, so the first failing path in walk order is the one reported and
+/// passing paths extend `selected` in order — identical observable behavior to
+/// the sequential per-entry loop, minus serialized canonicalize syscalls.
+/// Small selections stay sequential to avoid thread-spawn overhead.
+fn validate_chunked(
+    root: &Path,
+    candidates: &[String],
+    selected: &mut Vec<String>,
+) -> Result<(), String> {
+    const PARALLEL_THRESHOLD: usize = 32;
+    if candidates.len() < PARALLEL_THRESHOLD {
+        for rel in candidates {
+            validate_source(root, rel)?;
+            selected.push(rel.clone());
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(candidates.len());
+    let results =
+        crate::checkers::shared::map_limit(candidates, workers, |rel| validate_source(root, rel));
+    for (rel, result) in candidates.iter().zip(results) {
+        result?;
+        selected.push(rel.clone());
     }
     Ok(())
 }
