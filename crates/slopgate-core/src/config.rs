@@ -212,23 +212,12 @@ fn validate_pattern_fields(p: &Pattern) -> Result<(), String> {
     Ok(())
 }
 
-/// Adaptive rule compilation: sample this many patterns sequentially, then
-/// extrapolate. Measured (WSL2, 16 vCPU): thread spawn costs ~0.1 ms each,
-/// trivial patterns compile in ~15 µs and fancy lookaheads in ~200 µs, so a
-/// static pattern-count threshold cannot tell "parallelize" from "don't" —
-/// 4 trivial patterns cost 0.50 ms parallel vs 0.05 ms sequential, while a
-/// 7-pattern fancy pack is 1.23 ms parallel vs 1.49 ms sequential. Sampling
-/// decides from the real per-pattern cost instead.
-const SAMPLED_COMPILE_COUNT: usize = 2;
-
-/// Parallelize the remaining compiles once their estimated sequential cost
-/// (sampled average × remaining count) exceeds this — comfortably above the
-/// ~0.45 ms measured spawn+sync overhead, so the decision is noise-robust.
-const PARALLEL_SWITCH_AFTER_MS: f64 = 0.5;
-
-/// Spawn cap for rule compilation: beyond ~8 concurrent builds, malloc
-/// contention and spawn cost outweigh additional parallelism (measured).
-const PARALLEL_RULE_COMPILE_MAX_WORKERS: usize = 8;
+// Rule validation runs inline per pattern, in collection order, with the
+// first failure reported immediately (PR #30 review: splitting "all field
+// checks" from "all regex compiles" changed which error a multi-error config
+// reports). Compilation is memoized in `regex_engine`, so the inline pass and
+// the later scan still share one compiled artifact per pattern — the caching
+// win survives; only the parallel scheduling of it was dropped.
 
 /// Validate a raw regex pattern + optional flags by compiling it through the SAME
 /// engine selection the scanner uses (`regex_engine::compile_matcher` — linear
@@ -255,8 +244,6 @@ fn resolve_inner(
     let ux_packs = packs::ux_packs();
 
     let mut patterns: Vec<Pattern> = Vec::new();
-    // Aligned with `patterns`: source attribution for deferred regex validation.
-    let mut rule_sources: Vec<String> = Vec::new();
 
     for name in &raw.baseline {
         let Some(pack) = baseline_packs.get(name) else {
@@ -271,8 +258,7 @@ fn resolve_inner(
             ));
         };
         for p in pack {
-            validate_pattern_fields(p).map_err(|e| format!("{e} (from baseline:{name})"))?;
-            rule_sources.push(format!("baseline:{name}"));
+            validate_pattern(p).map_err(|e| format!("{e} (from baseline:{name})"))?;
             patterns.push(p.clone());
         }
     }
@@ -290,8 +276,7 @@ fn resolve_inner(
             ));
         };
         for p in pack {
-            validate_pattern_fields(p).map_err(|e| format!("{e} (from stack:{name})"))?;
-            rule_sources.push(format!("stack:{name}"));
+            validate_pattern(p).map_err(|e| format!("{e} (from stack:{name})"))?;
             patterns.push(p.clone());
         }
     }
@@ -302,9 +287,8 @@ fn resolve_inner(
         let pack = packs::load_project_pack(&abs)?;
         for (pack_name, patterns_in) in &pack {
             for p in patterns_in {
-                validate_pattern_fields(p)
+                validate_pattern(p)
                     .map_err(|e| format!("{e} (from project:{pack_name} in {})", abs.display()))?;
-                rule_sources.push(format!("project:{pack_name} in {}", abs.display()));
                 project_rule_ids.insert(p.id.clone());
                 patterns.push(p.clone());
             }
@@ -345,71 +329,13 @@ fn resolve_inner(
         for p in &pack.regex {
             let mut overridden = p.clone();
             overridden.severity = sev.clone();
-            validate_pattern_fields(&overridden).map_err(|e| format!("{e} (from ux:{key})"))?;
-            rule_sources.push(format!("ux:{key}"));
+            validate_pattern(&overridden).map_err(|e| format!("{e} (from ux:{key})"))?;
             patterns.push(overridden);
         }
         for id in &pack.ast_ids {
             ux_ast_severity.insert(id.clone(), sev.clone());
             ux_enabled_ast = true;
         }
-    }
-
-    // Regex compile-ability. Compilation is deterministic and memoized (see
-    // regex_engine). Adaptive scheduling: sample a few patterns sequentially,
-    // extrapolate the per-pattern cost, and parallelize the remainder only
-    // when its estimated sequential cost clearly exceeds thread-spawn
-    // overhead. Deterministic on every path: results merge in collection
-    // order and the first failure in order is reported — identical
-    // diagnostics to the previous inline sequential validation.
-    let perf_diag = std::env::var_os("SLOPGATE_PERF_DIAG").is_some();
-    let compile_started = std::time::Instant::now();
-    let sample_count = patterns.len().min(SAMPLED_COMPILE_COUNT);
-    let mut compile_results: Vec<Result<(), String>> = Vec::with_capacity(patterns.len());
-    let mut sampled_ms = 0f64;
-    for p in patterns.iter().take(sample_count) {
-        let sampled = std::time::Instant::now();
-        let result = validate_pattern_str(&p.pattern, p.flags.as_deref());
-        sampled_ms += sampled.elapsed().as_secs_f64() * 1000.0;
-        compile_results.push(result);
-    }
-    let remaining = patterns.len() - sample_count;
-    let estimated_remaining_ms = if sample_count > 0 {
-        sampled_ms / sample_count as f64 * remaining as f64
-    } else {
-        0.0
-    };
-    let workers = if remaining > 0 && estimated_remaining_ms > PARALLEL_SWITCH_AFTER_MS {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(remaining)
-            .min(PARALLEL_RULE_COMPILE_MAX_WORKERS)
-    } else {
-        1
-    };
-    if workers > 1 {
-        let rest: Vec<Result<(), String>> =
-            crate::checkers::shared::map_limit(&patterns[sample_count..], workers, |p| {
-                validate_pattern_str(&p.pattern, p.flags.as_deref())
-            });
-        compile_results.extend(rest);
-    } else {
-        for p in patterns.iter().skip(sample_count) {
-            compile_results.push(validate_pattern_str(&p.pattern, p.flags.as_deref()));
-        }
-    }
-    if perf_diag {
-        eprintln!(
-            "SLOPGATE_PERF rule_compile_ms={:.3} patterns={} workers={} est_remaining_seq_ms={:.2}",
-            compile_started.elapsed().as_secs_f64() * 1000.0,
-            patterns.len(),
-            workers,
-            estimated_remaining_ms
-        );
-    }
-    for (index, result) in compile_results.into_iter().enumerate() {
-        result.map_err(|e| format!("{e} (from {})", rule_sources[index]))?;
     }
 
     // Dedupe by id: last value wins, first-occurrence order (JS Map semantics).
@@ -893,5 +819,40 @@ ruleOverrides = ["raw-hex-color"]"#,
         let mut out: Vec<String> = s.iter().cloned().collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn validation_reports_first_pattern_error_in_collection_order() {
+        // PR #30 review regression: validation is a per-pattern unit in
+        // collection order (fields then regex). A bad regex in an earlier
+        // rule must be reported even when a later rule has an invalid
+        // severity — and vice versa. Splitting "all field checks" from "all
+        // regex compiles" changed which error wins and is not allowed back.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        fs::write(
+            dir.path().join("rules.json"),
+            r#"{"project":[
+                {"id":"project/bad-regex","severity":"high","pattern":"a(b","resolution":"r"},
+                {"id":"project/bad-severity","severity":"bogus","pattern":"fine","resolution":"r"}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(&cfg, "roots = []\nrules = [\"./rules.json\"]\n").unwrap();
+        let err = resolve_config(&cfg.to_string_lossy()).unwrap_err();
+        assert!(err.contains("bad regex"), "{err}");
+        assert!(!err.contains("invalid severity"), "{err}");
+
+        fs::write(
+            dir.path().join("rules.json"),
+            r#"{"project":[
+                {"id":"project/bad-severity","severity":"bogus","pattern":"fine","resolution":"r"},
+                {"id":"project/bad-regex","severity":"high","pattern":"a(b","resolution":"r"}
+            ]}"#,
+        )
+        .unwrap();
+        let err2 = resolve_config(&cfg.to_string_lossy()).unwrap_err();
+        assert!(err2.contains("invalid severity"), "{err2}");
+        assert!(!err2.contains("bad regex"), "{err2}");
     }
 }

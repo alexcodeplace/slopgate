@@ -464,34 +464,59 @@ fn violation_text(line: &str) -> String {
         .collect()
 }
 
-/// Outcome of scanning one file in pass 1. All diagnostics are pre-formatted
-/// so the ordered merge reproduces single-threaded output exactly.
-struct FileScanOutcome {
+/// Phase-1 (bounded collection) per-file outcome: compact facts that let the
+/// ordered merge replay the sequential scan's exact limit/error decisions —
+/// no finding text is buffered during parallel collection, and every counter
+/// is bounded by the scan's own limits.
+struct FileScanFacts {
     /// Formatted "source {file:?}: …" diagnostic; accumulated in file order.
     read_error: Option<String>,
-    /// Formatted "rule {id} at {file:?}:{line}: …" diagnostic; masks everything
-    /// else, exactly like the original immediate return.
+    /// Formatted "rule {id} at {file:?}:{line}: …" diagnostic — the first
+    /// fatal match error inside this file (rule/line order); masks everything.
     match_error: Option<String>,
-    /// (compiled-pattern index → line hits) for rules that hit in this file.
-    hits: Vec<(usize, Vec<LineHit>)>,
+    /// Matched lines recorded before `match_error` fired (and their summed
+    /// excerpt length). Lets the merge decide whether the cumulative limits
+    /// were already crossed at the match error's position.
+    hits_before_match_error: usize,
+    bytes_before_match_error: usize,
+    /// Total matched lines / excerpt bytes inside this file. When the worker
+    /// stopped at its file-local bound, these are the values at the stop —
+    /// sufficient on their own to decide the violation (cumulative grows
+    /// monotonically from ≥ 0).
     hit_count: usize,
     excerpt_bytes: usize,
 }
 
-/// Scan one file exactly as the sequential loop did: read + size limits, then
-/// per-rule glob/prefilter gating and per-line matching with local hit
-/// accounting. Pure function of (file, compiled rules): safe to run on worker
-/// threads; determinism is restored by the ordered merge in the caller.
-fn scan_one_file(
+/// Phase-2 (detail collection) per-file outcome, requested only for files the
+/// ordered merge proved non-fatal and hit-carrying. Their combined recorded
+/// text is bounded by the limits that did not fire (≤ 10 000 findings,
+/// ≤ 16 MiB excerpt).
+struct FileScanDetails {
+    /// (compiled rule index → line hits). Empty when the file carries none.
+    hits: Vec<(usize, Vec<LineHit>)>,
+    /// Fail-closed guard: set when the rescan observes a condition phase 1
+    /// proved impossible (the file changed between phases — a concurrent
+    /// writer). The scan reports incomplete instead of silently wrong.
+    anomaly: Option<String>,
+}
+
+/// One file's walk, shared by both phases. `details` collects hit text only
+/// when requested (phase 2); phase 1 passes `None` and receives compact facts,
+/// stopping at the file-local bound (the violation is already decided there).
+/// Pure function of (file, compiled rules): safe on worker threads;
+/// determinism is restored by the ordered merge in the caller.
+fn scan_file_walk(
     repo_root: &str,
     file: &str,
     file_count: usize,
     compiled: &[CompiledPattern<'_>],
-) -> FileScanOutcome {
-    let mut outcome = FileScanOutcome {
+    mut details: Option<&mut Vec<(usize, Vec<LineHit>)>>,
+) -> FileScanFacts {
+    let mut facts = FileScanFacts {
         read_error: None,
         match_error: None,
-        hits: Vec::new(),
+        hits_before_match_error: 0,
+        bytes_before_match_error: 0,
         hit_count: 0,
         excerpt_bytes: 0,
     };
@@ -511,20 +536,21 @@ fn scan_one_file(
     let contents = match read {
         Ok(content) => content,
         Err(error) => {
-            outcome.read_error = Some(format!("source {file:?}: {error}"));
-            return outcome;
+            facts.read_error = Some(format!("source {file:?}: {error}"));
+            return facts;
         }
     };
     if contents.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
-        outcome.read_error = Some(format!(
+        facts.read_error = Some(format!(
             "source {file:?}: line exceeds 1 MiB regex scan limit"
         ));
-        return outcome;
+        return facts;
     }
     let lines: Vec<&str> = contents.split('\n').collect();
     let is_test_file = crate::enumerate::is_test_file(file);
+    let recording = details.is_some();
 
-    for (rule_index, cp) in compiled.iter().enumerate() {
+    'rules: for (rule_index, cp) in compiled.iter().enumerate() {
         let p = cp.pattern;
         if is_test_file && !p.scan_test_files.unwrap_or(false) {
             continue;
@@ -547,25 +573,59 @@ fn scan_one_file(
             let matched = match cp.re.is_match(line) {
                 Ok(matched) => matched,
                 Err(error) => {
-                    outcome.match_error =
+                    facts.match_error =
                         Some(format!("rule {} at {file:?}:{}: {error}", p.id, i + 1));
-                    return outcome;
+                    facts.hits_before_match_error = facts.hit_count;
+                    facts.bytes_before_match_error = facts.excerpt_bytes;
+                    return facts;
                 }
             };
             if matched {
-                outcome.hit_count += 1;
-                outcome.excerpt_bytes = outcome.excerpt_bytes.saturating_add(line.len());
-                per_file.push(LineHit {
-                    line: (i + 1) as u32,
-                    text: (*line).to_string(),
-                });
+                facts.hit_count += 1;
+                facts.excerpt_bytes = facts.excerpt_bytes.saturating_add(line.len());
+                if recording {
+                    per_file.push(LineHit {
+                        line: (i + 1) as u32,
+                        text: (*line).to_string(),
+                    });
+                }
+                // Phase-1 bound: once this file alone crosses a limit, the
+                // merge's cumulative check (monotonic, starting from ≥ 0)
+                // crosses at or before this point, so the reported counters
+                // decide the violation on their own. Phase 2 never reaches
+                // this branch: the merge proved no violation is possible.
+                if !recording
+                    && (facts.hit_count > crate::protocol::MAX_DIAGNOSTICS
+                        || facts.excerpt_bytes > 16 * 1024 * 1024)
+                {
+                    break 'rules;
+                }
             }
         }
-        if !per_file.is_empty() {
-            outcome.hits.push((rule_index, per_file));
+        if recording {
+            if let Some(out) = details.as_mut() {
+                if !per_file.is_empty() {
+                    out.push((rule_index, per_file));
+                }
+            }
         }
     }
-    outcome
+    facts
+}
+
+/// Phase-2 worker: rescan one proven-non-fatal, hit-carrying file and record
+/// its hit details. Any observed error means the tree changed between phases
+/// (concurrent writer) — fail closed rather than emit a silently wrong result.
+fn scan_file_details(
+    repo_root: &str,
+    file: &str,
+    file_count: usize,
+    compiled: &[CompiledPattern<'_>],
+) -> FileScanDetails {
+    let mut hits: Vec<(usize, Vec<LineHit>)> = Vec::new();
+    let facts = scan_file_walk(repo_root, file, file_count, compiled, Some(&mut hits));
+    let anomaly = facts.read_error.or(facts.match_error);
+    FileScanDetails { hits, anomaly }
 }
 
 /// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`. Per-file
@@ -603,13 +663,14 @@ pub fn scan_regex_checked(
         return Ok(vec![]);
     }
 
-    // pass 1: one read per file; hits per pattern id → file → line hits.
-    // CPU-bound per-file work is distributed across machine parallelism for
-    // larger selections; the ordered merge below reproduces the original
-    // single-threaded diagnostics, ordering and limits exactly. Small
-    // selections stay sequential so thread-spawn cost never dominates a
-    // tiny scan. Concurrency is bounded by the machine's parallelism and is
-    // joined before any nested checker scheduling (SG-PERF-001).
+    // pass 1 (bounded collection): workers compute compact per-file facts —
+    // counters, the first match error, and pre-error hit totals — without
+    // buffering any finding text. Peak memory therefore stays at the scan's
+    // own limits regardless of tree shape. The ordered merge below replays
+    // the sequential scan's exact fatal decisions. Small selections stay
+    // sequential so thread-spawn cost never dominates a tiny scan; worker
+    // concurrency is bounded by machine parallelism and joined before any
+    // nested checker scheduling (SG-PERF-001).
     let workers = if files.len() >= 32 {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -618,43 +679,94 @@ pub fn scan_regex_checked(
     } else {
         1
     };
-    let outcomes: Vec<FileScanOutcome> = if workers > 1 {
+    let facts: Vec<FileScanFacts> = if workers > 1 {
         crate::checkers::shared::map_limit(files, workers, |file| {
-            scan_one_file(&config.repo_root, file, files.len(), &compiled)
+            scan_file_walk(&config.repo_root, file, files.len(), &compiled, None)
         })
     } else {
         files
             .iter()
-            .map(|file| scan_one_file(&config.repo_root, file, files.len(), &compiled))
+            .map(|file| scan_file_walk(&config.repo_root, file, files.len(), &compiled, None))
             .collect()
     };
 
-    let mut hits: HashMap<&str, HashMap<&str, Vec<LineHit>>> = HashMap::new();
-    let mut total_hits = 0usize;
-    let mut excerpt_bytes = 0usize;
-    for (file, outcome) in files.iter().zip(outcomes) {
-        // Diagnostics precedence is identical to the sequential loop: a match
-        // error masks everything (immediate return), read errors accumulate in
-        // file order, and the finding/excerpt limits trigger on the first file
-        // whose cumulative contribution crosses them.
-        if let Some(error) = outcome.match_error {
+    // Ordered replay: a match error is compared against the cumulative limits
+    // at its position (the hits recorded before it); a limit violation fires
+    // at the first file in order whose contribution crosses them; read errors
+    // accumulate in order and are masked by any later fatal, exactly like the
+    // sequential loop. Only files that survive without a fatal and carry hits
+    // proceed to detail collection.
+    let mut cum_hits = 0usize;
+    let mut cum_bytes = 0usize;
+    let mut contributing: Vec<usize> = Vec::new();
+    for (index, facts) in facts.into_iter().enumerate() {
+        if let Some(error) = facts.match_error {
+            if cum_hits.saturating_add(facts.hits_before_match_error)
+                > crate::protocol::MAX_DIAGNOSTICS
+                || cum_bytes.saturating_add(facts.bytes_before_match_error) > 16 * 1024 * 1024
+            {
+                return Err(vec![
+                    "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".into(),
+                ]);
+            }
             return Err(vec![error]);
         }
-        if let Some(error) = outcome.read_error {
+        if let Some(error) = facts.read_error {
             errors.push(error);
             continue;
         }
-        total_hits = total_hits.saturating_add(outcome.hit_count);
-        excerpt_bytes = excerpt_bytes.saturating_add(outcome.excerpt_bytes);
-        if total_hits > crate::protocol::MAX_DIAGNOSTICS || excerpt_bytes > 16 * 1024 * 1024 {
+        cum_hits = cum_hits.saturating_add(facts.hit_count);
+        cum_bytes = cum_bytes.saturating_add(facts.excerpt_bytes);
+        if cum_hits > crate::protocol::MAX_DIAGNOSTICS || cum_bytes > 16 * 1024 * 1024 {
             return Err(vec![
                 "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".into(),
             ]);
         }
-        for (rule_index, per_file) in outcome.hits {
-            hits.entry(compiled[rule_index].pattern.id.as_str())
-                .or_default()
-                .insert(file.as_str(), per_file);
+        if facts.hit_count > 0 {
+            contributing.push(index);
+        }
+    }
+
+    // pass 2 (detail collection): only files proven non-fatal and hit-carrying
+    // are rescanned; their combined finding text is bounded by the limits that
+    // did not fire (≤ 10 000 findings, ≤ 16 MiB excerpt), so this phase cannot
+    // grow unbounded. The rescan reproduces the same matches (pure functions
+    // of file content); a file that changed between phases fails the scan
+    // closed instead of silently reporting a wrong result.
+    let mut hits: HashMap<&str, HashMap<&str, Vec<LineHit>>> = HashMap::new();
+    if !contributing.is_empty() {
+        let detail_workers = if contributing.len() >= 32 {
+            workers.min(contributing.len())
+        } else {
+            1
+        };
+        let details: Vec<(usize, FileScanDetails)> = if detail_workers > 1 {
+            crate::checkers::shared::map_limit(&contributing, detail_workers, |&index| {
+                (
+                    index,
+                    scan_file_details(&config.repo_root, &files[index], files.len(), &compiled),
+                )
+            })
+        } else {
+            contributing
+                .iter()
+                .map(|&index| {
+                    (
+                        index,
+                        scan_file_details(&config.repo_root, &files[index], files.len(), &compiled),
+                    )
+                })
+                .collect()
+        };
+        for (index, detail) in details {
+            if let Some(anomaly) = detail.anomaly {
+                return Err(vec![anomaly]);
+            }
+            for (rule_index, per_file) in detail.hits {
+                hits.entry(compiled[rule_index].pattern.id.as_str())
+                    .or_default()
+                    .insert(files[index].as_str(), per_file);
+            }
         }
     }
 
