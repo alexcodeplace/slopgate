@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -55,16 +56,26 @@ const BASELINE_JSON: &str = include_str!("baseline.json");
 const STACK_JSON: &str = include_str!("stack.json");
 const UX_JSON: &str = include_str!("ux.json");
 
-pub fn baseline_packs() -> Packs {
-    serde_json::from_str(BASELINE_JSON).expect("baseline.json")
+// The embedded JSON is immutable for the process lifetime. Parsing once removes
+// repeated deserialize+clone work from every scan invocation; the accessors keep
+// returning shared references so callers see identical data.
+static BASELINE_PACKS: LazyLock<Packs> =
+    LazyLock::new(|| serde_json::from_str(BASELINE_JSON).expect("baseline.json"));
+static STACK_PACKS: LazyLock<Packs> =
+    LazyLock::new(|| serde_json::from_str(STACK_JSON).expect("stack.json"));
+static UX_PACKS: LazyLock<UxPacks> =
+    LazyLock::new(|| serde_json::from_str(UX_JSON).expect("ux.json"));
+
+pub fn baseline_packs() -> &'static Packs {
+    &BASELINE_PACKS
 }
 
-pub fn stack_packs() -> Packs {
-    serde_json::from_str(STACK_JSON).expect("stack.json")
+pub fn stack_packs() -> &'static Packs {
+    &STACK_PACKS
 }
 
-pub fn ux_packs() -> UxPacks {
-    serde_json::from_str(UX_JSON).expect("ux.json")
+pub fn ux_packs() -> &'static UxPacks {
+    &UX_PACKS
 }
 
 /// Load a project rule pack (same keyed-map JSON shape as baseline.json) from disk.

@@ -51,14 +51,20 @@ fn literal_prefilters_equal_the_original_regex_search() {
 #[test]
 fn optimized_matchers_preserve_all_shipped_canaries() {
     let mut patterns: Vec<Pattern> = crate::rules::packs::baseline_packs()
-        .into_values()
+        .values()
         .flatten()
+        .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().into_values().flatten());
+    patterns.extend(
+        crate::rules::packs::stack_packs()
+            .values()
+            .flatten()
+            .cloned(),
+    );
     patterns.extend(
         crate::rules::packs::ux_packs()
-            .into_values()
-            .flat_map(|pack| pack.regex),
+            .values()
+            .flat_map(|pack| pack.regex.clone()),
     );
     for pattern in patterns {
         let flags = pattern.flags.as_deref().unwrap_or("");
@@ -107,14 +113,20 @@ fn literal_proofs_preserve_scoped_flags_and_optional_branches() {
 #[test]
 fn file_prefilter_has_no_false_negatives_for_shipped_canaries() {
     let mut patterns: Vec<Pattern> = crate::rules::packs::baseline_packs()
-        .into_values()
+        .values()
         .flatten()
+        .cloned()
         .collect();
-    patterns.extend(crate::rules::packs::stack_packs().into_values().flatten());
+    patterns.extend(
+        crate::rules::packs::stack_packs()
+            .values()
+            .flatten()
+            .cloned(),
+    );
     patterns.extend(
         crate::rules::packs::ux_packs()
-            .into_values()
-            .flat_map(|pack| pack.regex),
+            .values()
+            .flat_map(|pack| pack.regex.clone()),
     );
     for pattern in patterns {
         let matcher =
@@ -235,7 +247,7 @@ fn linear_file_prefilter_preserves_anchors_flags_and_optional_literals() {
             // is not an oracle for the original scanner's linear branch.
             let Matcher::Linear {
                 regex: original, ..
-            } = &matcher
+            } = &*matcher
             else {
                 panic!("fixture must use the original linear engine: {expression}");
             };
@@ -261,7 +273,7 @@ fn linear_file_prefilter_preserves_anchors_flags_and_optional_literals() {
 #[test]
 fn linear_prefilters_are_lazy_and_amortized() {
     let matcher = compile_matcher("needle", "i").unwrap();
-    let Matcher::Linear { necessary, .. } = &matcher else {
+    let Matcher::Linear { necessary, .. } = &*matcher else {
         panic!("fixture must use the linear engine");
     };
     assert!(necessary.get().is_none());
@@ -281,4 +293,102 @@ fn linear_prefilters_are_lazy_and_amortized() {
     let compatibility = compile_matcher(r"needle(?=!)", "i").unwrap();
     assert!(compatibility.should_prefilter_file(8, 1));
     assert!(!compatibility.should_prefilter_file(7, 1000));
+}
+
+// --- PR #30 review regressions: limit/fatal semantics on the parallel path ---
+
+fn limit_tree(dir: &std::path::Path, files: usize, hits_per_file: usize) -> Vec<String> {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let line = "TODO: implement\n";
+    let mut names = Vec::new();
+    for i in 0..files {
+        let name = format!("src/f{i:03}.ts");
+        std::fs::write(dir.join(&name), line.repeat(hits_per_file)).unwrap();
+        names.push(name);
+    }
+    names
+}
+
+fn probe_config(
+    dir: &std::path::Path,
+    pattern: serde_json::Value,
+) -> crate::config::ResolvedConfig {
+    let mut config = crate::config::resolve_config_str("astEnabled=false").unwrap();
+    config.repo_root = dir.to_string_lossy().into_owned();
+    config
+        .patterns
+        .push(serde_json::from_value(pattern).unwrap());
+    config
+}
+
+#[test]
+fn parallel_selection_limit_error_is_deterministic() {
+    // 40 files × 300 findings = 12 000 > MAX_DIAGNOSTICS, and ≥32 files
+    // engages the parallel path. The ordered replay must produce the
+    // sequential limit error identically on every run, without buffering
+    // finding text before the limit decision.
+    let dir = tempfile::TempDir::new().unwrap();
+    let files = limit_tree(dir.path(), 40, 300);
+    let config = probe_config(
+        dir.path(),
+        serde_json::json!({"id":"probe","severity":"high","resolution":"r","pattern":"TODO"}),
+    );
+    let first = scan_regex_checked(&config, &files, false);
+    for _ in 0..3 {
+        assert_eq!(first, scan_regex_checked(&config, &files, false));
+    }
+    let errors = first.unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("regex diagnostics exceed"), "{errors:?}");
+}
+
+#[test]
+fn parallel_limit_error_masks_earlier_read_errors() {
+    // Invalid UTF-8 first: accumulates a read error; later files cross the
+    // finding limit. Sequential semantics: the limit error masks accumulated
+    // read errors — the parallel replay must behave identically.
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut files = limit_tree(dir.path(), 39, 300);
+    std::fs::write(dir.path().join("src/bad-utf8.ts"), [0xffu8, 0xfe, 0xfd]).unwrap();
+    files.insert(0, "src/bad-utf8.ts".to_string());
+    let config = probe_config(
+        dir.path(),
+        serde_json::json!({"id":"probe","severity":"high","resolution":"r","pattern":"TODO"}),
+    );
+    let errors = scan_regex_checked(&config, &files, false).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("regex diagnostics exceed"), "{errors:?}");
+    assert!(!errors[0].contains("utf-8"), "{errors:?}");
+}
+
+#[test]
+fn parallel_match_error_propagates_verbatim() {
+    // One file trips the bounded work limit among 39 clean files. The match
+    // error must surface verbatim (same string as sequential) and repeat.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let mut files = Vec::new();
+    for i in 0..39 {
+        let name = format!("src/c{i:02}.ts");
+        std::fs::write(dir.path().join(&name), "plain line\n").unwrap();
+        files.push(name);
+    }
+    std::fs::write(
+        dir.path().join("src/hot.ts"),
+        format!("{}!", "a".repeat(512)),
+    )
+    .unwrap();
+    files.push("src/hot.ts".to_string());
+    let config = probe_config(
+        dir.path(),
+        serde_json::json!({"id":"probe","severity":"high","resolution":"r","pattern":"^(a+)+(?<=a)b"}),
+    );
+    let first = scan_regex_checked(&config, &files, false);
+    for _ in 0..3 {
+        assert_eq!(first, scan_regex_checked(&config, &files, false));
+    }
+    let errors = first.unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("work limit"), "{errors:?}");
+    assert!(errors[0].contains("src/hot.ts"), "{errors:?}");
 }

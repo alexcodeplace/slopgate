@@ -443,7 +443,7 @@ max=$(cat "$state/max")
 if [ "$active" -gt "$max" ]; then
   printf '%s\n' "$active" > "$state/max"
 fi
-rmdir "$state/lock"
+rmdir "$state/lock" 2>/dev/null || true
 case "$name" in
   a) sleep 0.30; code=2301 ;;
   b) sleep 0.20; code=2302 ;;
@@ -453,8 +453,8 @@ esac
 printf '%s.ts(1,1): error TS%s: finding %s\n' "$name" "$code" "$name"
 printf 'error TS5000: config %s\n' "$name"
 while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.01; done
-rm "$state/active-$name"
-rmdir "$state/lock"
+rm -f "$state/active-$name"
+rmdir "$state/lock" 2>/dev/null || true
 exit 2
 "#,
             state.to_string_lossy()

@@ -182,6 +182,14 @@ fn ux_ast_all_ids() -> HashSet<String> {
 
 /// Validate a pattern's required fields and regex compile-ability.
 pub fn validate_pattern(p: &Pattern) -> Result<(), String> {
+    validate_pattern_fields(p)?;
+    validate_pattern_str(&p.pattern, p.flags.as_deref())
+}
+
+/// Required-field + severity checks (cheap, allocation-light). Regex
+/// compile-ability is validated separately in `resolve_inner` so larger rule
+/// sets can compile across machine parallelism without changing diagnostics.
+fn validate_pattern_fields(p: &Pattern) -> Result<(), String> {
     for (k, v) in [
         ("id", p.id.as_str()),
         ("severity", p.severity.as_str()),
@@ -201,16 +209,27 @@ pub fn validate_pattern(p: &Pattern) -> Result<(), String> {
     ) {
         return Err(format!("slopgate: invalid severity for rule {}", p.id));
     }
-    validate_pattern_str(&p.pattern, p.flags.as_deref())
+    Ok(())
 }
 
+// Rule validation runs inline per pattern, in collection order, with the
+// first failure reported immediately (PR #30 review: splitting "all field
+// checks" from "all regex compiles" changed which error a multi-error config
+// reports). Compilation is memoized in `regex_engine`, so the inline pass and
+// the later scan still share one compiled artifact per pattern — the caching
+// win survives; only the parallel scheduling of it was dropped.
+
 /// Validate a raw regex pattern + optional flags by compiling it through the SAME
-/// engine used for matching (`regex_engine::compile_line_regex` — fancy-regex with
-/// JS-compat translation). Validating with the strict `regex` crate wrongly rejected
-/// look-ahead patterns that both the matcher and JS `RegExp` accept (e.g. baseline
-/// `raw-rgb-color`'s `(?![^)]*var\()`).
+/// engine selection the scanner uses (`regex_engine::compile_matcher` — linear
+/// engine when compatible, bounded fancy-regex fallback otherwise). Validation
+/// therefore accepts exactly what scanning can execute, and both share one
+/// memoized compiled artifact per (pattern, flags). The former fancy-only check
+/// existed because strict-`regex`-crate validation wrongly rejected look-ahead
+/// patterns that both the matcher and JS `RegExp` accept (e.g. baseline
+/// `raw-rgb-color`'s `(?![^)]*var\()`); linear-first keeps that acceptance
+/// while removing a duplicate expensive build per pattern per invocation.
 pub fn validate_pattern_str(pattern: &str, flags: Option<&str>) -> Result<(), String> {
-    crate::regex_engine::compile_line_regex(pattern, flags.unwrap_or(""))
+    crate::regex_engine::compile_matcher(pattern, flags.unwrap_or(""))
         .map(|_| ())
         .map_err(|e| format!("slopgate: bad regex: {e}"))
 }
@@ -800,5 +819,40 @@ ruleOverrides = ["raw-hex-color"]"#,
         let mut out: Vec<String> = s.iter().cloned().collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn validation_reports_first_pattern_error_in_collection_order() {
+        // PR #30 review regression: validation is a per-pattern unit in
+        // collection order (fields then regex). A bad regex in an earlier
+        // rule must be reported even when a later rule has an invalid
+        // severity — and vice versa. Splitting "all field checks" from "all
+        // regex compiles" changed which error wins and is not allowed back.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        fs::write(
+            dir.path().join("rules.json"),
+            r#"{"project":[
+                {"id":"project/bad-regex","severity":"high","pattern":"a(b","resolution":"r"},
+                {"id":"project/bad-severity","severity":"bogus","pattern":"fine","resolution":"r"}
+            ]}"#,
+        )
+        .unwrap();
+        fs::write(&cfg, "roots = []\nrules = [\"./rules.json\"]\n").unwrap();
+        let err = resolve_config(&cfg.to_string_lossy()).unwrap_err();
+        assert!(err.contains("bad regex"), "{err}");
+        assert!(!err.contains("invalid severity"), "{err}");
+
+        fs::write(
+            dir.path().join("rules.json"),
+            r#"{"project":[
+                {"id":"project/bad-severity","severity":"bogus","pattern":"fine","resolution":"r"},
+                {"id":"project/bad-regex","severity":"high","pattern":"a(b","resolution":"r"}
+            ]}"#,
+        )
+        .unwrap();
+        let err2 = resolve_config(&cfg.to_string_lossy()).unwrap_err();
+        assert!(err2.contains("invalid severity"), "{err2}");
+        assert!(!err2.contains("bad regex"), "{err2}");
     }
 }
