@@ -558,6 +558,31 @@ mod tests {
         assert!(validate_pattern_str(r"\d+", Some("i")).is_ok());
     }
 
+    /// Direct unit pin of the engine-policy contract documented on
+    /// `compile_matcher` (SG-RULE-001: validation accepts exactly what the
+    /// scanner can execute) and on `validate_pattern_str` itself:
+    /// validation routes through the SAME memoized compile path the scan
+    /// uses (linear-first, compatibility fallback), never a divergent
+    /// engine. Two guards: (1) the named example — baseline
+    /// `raw-rgb-color`'s pattern embeds a negative look-ahead that strict
+    /// regex-crate-only validation would reject even though the matcher
+    /// executes it via the fallback; (2) parity with the scanner's compile
+    /// entry point across all three engine paths — linear success
+    /// (`\d+`), fallback success (look-ahead), double failure (`a(b`).
+    /// The rejection test above passes under ANY engine choice; these
+    /// assertions fail if validation ever diverges from the scanner.
+    #[test]
+    fn validate_pattern_str_matches_scanner_engine_policy() {
+        assert!(validate_pattern_str(r"\b(?:rgba?|hsla?)\((?![^)]*var\()", None).is_ok());
+        for pattern in [r"\d+", r"(?![^)]*var\()", "a(b"] {
+            assert_eq!(
+                validate_pattern_str(pattern, None).is_ok(),
+                crate::regex_engine::compile_matcher(pattern, "").is_ok(),
+                "validation must accept exactly what scanning can execute: {pattern:?}"
+            );
+        }
+    }
+
     #[test]
     fn defaults_present() {
         let c = resolve_config(&cfg_path()).unwrap();
