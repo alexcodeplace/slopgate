@@ -34,6 +34,14 @@ static LITERALS_CACHE: LazyLock<Mutex<LiteralProofCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static MATCHER_CACHE: LazyLock<Mutex<MatcherCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Test-only instrumentation for the mid-scan cancel race stress test
+/// (REVIEW-LOG E4): counts phase-1 walks that truncated at the 1024-line
+/// cancel poll. Compiled out of every non-test build; it lets the stress
+/// test prove the race path actually executed instead of passing
+/// vacuously.
+#[cfg(test)]
+static MID_SCAN_ABORT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// Linear-time matching is preferred. Compatibility features retain an explicit
 /// work limit and a proven necessary-literal prefilter, never a rule-ID shortcut.
 #[derive(Debug)]
@@ -670,6 +678,8 @@ fn scan_file_walk(
                 (i & 1023) == 1023 && index > cancel_after.load(Ordering::Relaxed)
             }) {
                 aborted = true;
+                #[cfg(test)]
+                MID_SCAN_ABORT_COUNT.fetch_add(1, Ordering::Relaxed);
                 break 'rules;
             }
             let matched = match cp.re.is_match(line) {
@@ -1400,6 +1410,78 @@ staged = ["high"]
             errors,
             vec!["regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()]
         );
+    }
+
+    /// REVIEW-LOG E4 robustness: stress the true mid-scan truncation race.
+    /// The existing cancel tests exercise the deterministic claim-time path
+    /// (the decider publishes before later files start, so they skip
+    /// dead-on-arrival), and files under 1024 lines never reach the mid-scan
+    /// poll at all. Here the decider (index 1) is small and crosses the
+    /// local limit at its 10001st hit, while 30 large files (60k lines at
+    /// 20% hit density — they cross locally only at line 50000, after the
+    /// decider's publish under every per-line cost regime: even with free
+    /// literal rejection, completing costs 12k match-equivalent evaluations
+    /// versus the decider's 10k) are still in flight when it publishes.
+    /// Every run must return the byte-identical limit error whatever the
+    /// interleaving, and on machines with ≥2 workers the test-only counter
+    /// must show the mid-scan abort path actually executed (no vacuous
+    /// pass). A single worker takes the sequential path, where later files
+    /// always hit the claim-time check instead — hence the parallelism
+    /// gate on the coverage assertion.
+    #[test]
+    fn mid_scan_cancel_race_stress_preserves_outcome() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        // Index 0 stays clean: the sequential probe must not decide.
+        fs::write(root.join("src/a.ts"), "const clean = 1;\n").unwrap();
+        // Index 1 is the decider: crosses the local limit at hit 10001.
+        let mut hot = String::new();
+        for _ in 0..(crate::protocol::MAX_DIAGNOSTICS + 1) {
+            hot.push_str("const x = foo as any;\n");
+        }
+        fs::write(root.join("src/b.ts"), &hot).unwrap();
+        // Indices 2..31: large files in flight past the decider's publish,
+        // each offering ~48 mid-scan polls after line 1024.
+        let mut sparse = String::new();
+        for line in 0..60_000 {
+            if line % 5 == 0 {
+                sparse.push_str("const x = foo as any;\n");
+            } else {
+                sparse.push_str("const clean = 1;\n");
+            }
+        }
+        let mut files = vec!["src/a.ts".to_string(), "src/b.ts".to_string()];
+        for i in 2..32 {
+            let name = format!("src/big_{i}.ts");
+            fs::write(root.join(&name), &sparse).unwrap();
+            files.push(name);
+        }
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let aborts_before = MID_SCAN_ABORT_COUNT.load(Ordering::Relaxed);
+        for run in 0..30 {
+            let errors = scan_regex_checked(&config, &files, false).unwrap_err();
+            assert_eq!(
+                errors,
+                vec![
+                    "regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()
+                ],
+                "run {run}: parallel cancel must not change the outcome"
+            );
+        }
+        let parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if parallelism >= 2 {
+            // 30 runs × up to ~15 large files in flight per run: for the
+            // counter to stay flat would require systematic starvation,
+            // not bad luck.
+            assert!(
+                MID_SCAN_ABORT_COUNT.load(Ordering::Relaxed) > aborts_before,
+                "mid-scan cancel abort never executed (parallelism={parallelism})"
+            );
+        }
     }
 
     #[test]
