@@ -1441,6 +1441,134 @@ staged = ["high"]
         );
     }
 
+    /// Boundary companion to the line-limit error pin (performance_tests.rs
+    /// `file_prefilter_cannot_skip_input_validation`, MAX_LINE_BYTES + 1):
+    /// the worker check is a strict `>`, so a line of EXACTLY MAX_LINE_BYTES
+    /// must scan clean — a `>=` flip would hard-error legitimate 1 MiB lines.
+    /// The leading as-any hit proves the scan completed past the boundary
+    /// line instead of erroring before any rule ran.
+    #[test]
+    fn exact_max_line_bytes_stays_under_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut contents = String::with_capacity(MAX_LINE_BYTES + 64);
+        contents.push_str("const x = foo as any;\n");
+        contents.push_str(&"x".repeat(MAX_LINE_BYTES));
+        contents.push('\n');
+        fs::write(root.join("src/a.ts"), &contents).unwrap();
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let files = vec!["src/a.ts".to_string()];
+        let findings = scan_regex(&config, &files, false);
+        assert_eq!(
+            findings.len(),
+            1,
+            "a line of exactly MAX_LINE_BYTES must not trigger the line-limit error"
+        );
+        assert_eq!(findings[0].line, 1);
+    }
+
+    /// Boundary companion on the other strict limit: the read site errors
+    /// only ABOVE MAX_SOURCE_BYTES (strict `>` at the take-bound check), so
+    /// a file of EXACTLY 16 MiB must scan clean — a `>=` flip would
+    /// hard-error legitimate limit-sized files. The 22-byte as-any lead
+    /// keeps the total exact (even 2-byte filler) and proves completion.
+    #[test]
+    fn exact_max_source_bytes_stays_under_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let lead = "const x = foo as any;\n";
+        let target = MAX_SOURCE_BYTES as usize;
+        assert_eq!(lead.len() % 2, 0, "filler math needs an even lead");
+        let mut contents = String::with_capacity(target + 1);
+        contents.push_str(lead);
+        for _ in 0..((target - lead.len()) / 2) {
+            contents.push_str("x\n");
+        }
+        assert_eq!(contents.len(), target);
+        fs::write(root.join("src/a.ts"), &contents).unwrap();
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let files = vec!["src/a.ts".to_string()];
+        let findings = scan_regex(&config, &files, false);
+        assert_eq!(
+            findings.len(),
+            1,
+            "a file of exactly MAX_SOURCE_BYTES must not trigger the source-limit error"
+        );
+        assert_eq!(findings[0].line, 1);
+    }
+
+    /// The repo-mode min_files threshold (pass-2 `by_file.len() < min_files`)
+    /// had no boundary coverage — only the file-mode skip was pinned. Pins
+    /// BOTH sides of the strict `<`: min_files=2 must fire when EXACTLY 2
+    /// distinct files contribute hits (len == min_files) and stay silent
+    /// when 2 hits land in 1 file (len == min_files - 1; the check counts
+    /// distinct files, not hits). A `<=` flip would silence rules sitting
+    /// exactly at their threshold.
+    #[test]
+    fn min_files_repo_mode_boundary_is_strict() {
+        let make_config = |root: &std::path::Path| {
+            let mut config = resolve_config_str_with_root(
+                root,
+                r#"
+baseline = []
+rules = []
+[gate]
+file = ["critical"]
+staged = ["critical"]
+"#,
+            );
+            config.patterns.push(Pattern {
+                id: "cross-file-eval".into(),
+                severity: "critical".into(),
+                pattern: r"eval\(".into(),
+                resolution: "no eval".into(),
+                title: None,
+                description: None,
+                category: Some("test".into()),
+                flags: None,
+                canary: None,
+                negative_canary: None,
+                include_globs: None,
+                exclude_globs: None,
+                min_files: Some(2),
+                scan_test_files: None,
+            });
+            config
+        };
+
+        // Exactly at the threshold: 2 distinct files × 1 hit must fire.
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.ts"), "eval(x);\n").unwrap();
+        fs::write(root.join("src/b.ts"), "eval(y);\n").unwrap();
+        let config = make_config(root);
+        let files = vec!["src/a.ts".to_string(), "src/b.ts".to_string()];
+        let violations = scan_regex(&config, &files, false);
+        assert_eq!(
+            violations.len(),
+            2,
+            "min_files=2 with exactly 2 contributing files must fire"
+        );
+
+        // One below: 2 hits in a single file must stay silent.
+        let dir2 = TempDir::new().unwrap();
+        let root2 = dir2.path();
+        fs::create_dir_all(root2.join("src")).unwrap();
+        fs::write(root2.join("src/a.ts"), "eval(x);\neval(y);\n").unwrap();
+        let config2 = make_config(root2);
+        let files2 = vec!["src/a.ts".to_string()];
+        let violations2 = scan_regex(&config2, &files2, false);
+        assert!(
+            violations2.is_empty(),
+            "min_files=2 with hits in only 1 distinct file must not fire"
+        );
+    }
+
     /// REVIEW-LOG E4 robustness: stress the true mid-scan truncation race.
     /// The existing cancel tests exercise the deterministic claim-time path
     /// (the decider publishes before later files start, so they skip
