@@ -155,7 +155,7 @@ pub fn list_source_files(
                 // entry in walk order is still the reported one; the
                 // one-million-file bound is enforced per entry inside chunk
                 // validation, in the same order as the sequential loop.
-                const WALK_CHUNK: usize = 4096;
+                // (WALK_CHUNK lives at module scope so tests observe it.)
                 let mut chunk: Vec<String> = Vec::with_capacity(WALK_CHUNK);
                 let mut walk_error: Option<String> = None;
                 for entry in WalkDir::new(configured).into_iter().filter_entry(|entry| {
@@ -187,8 +187,24 @@ pub fn list_source_files(
                         }
                         chunk.push(rel);
                         if chunk.len() >= WALK_CHUNK {
-                            validate_chunked(&root, &chunk, &mut selected, Some(MAX_SOURCE_FILES))?;
+                            // Clear the chunk BEFORE propagating a flush
+                            // failure. The error handler below re-validates
+                            // the pending chunk so earlier diagnostics win;
+                            // a flushed chunk left pending would have its
+                            // passing entries validated and pushed into
+                            // `selected` a second time, and near the bound
+                            // that re-push could cross the limit and swap
+                            // the flush's own (earliest) validation error
+                            // for the bound error. The sequential reference
+                            // loop never re-validates flushed entries.
+                            let flush = validate_chunked(
+                                &root,
+                                &chunk,
+                                &mut selected,
+                                Some(MAX_SOURCE_FILES),
+                            );
                             chunk.clear();
+                            flush?;
                             if selected.len() > MAX_SOURCE_FILES {
                                 return Err(MAX_SOURCE_FILES_ERROR.into());
                             }
@@ -246,7 +262,22 @@ fn validate_source(root: &Path, rel: &str) -> Result<(), String> {
 
 /// The discovery bound is part of the walk-mode contract; the message is
 /// fixed and callers/tests match it exactly.
+///
+/// The bound and the walk chunk shrink under `cfg(test)` so their
+/// interaction is reachable with fixture-sized directories (a
+/// one-million-file fixture is not viable in unit tests). The override
+/// applies only to this crate's own test build — dependent crates and
+/// integration tests compile the lib without `cfg(test)`, so the
+/// production values are unchanged. Every walk-mode fixture in this
+/// crate's tests must stay below `MAX_SOURCE_FILES` applicable files.
+#[cfg(not(test))]
 const MAX_SOURCE_FILES: usize = 1_000_000;
+#[cfg(not(test))]
+const WALK_CHUNK: usize = 4096;
+#[cfg(test)]
+const MAX_SOURCE_FILES: usize = 100;
+#[cfg(test)]
+const WALK_CHUNK: usize = 8;
 const MAX_SOURCE_FILES_ERROR: &str = "source enumeration exceeds one million files";
 
 /// Validate discovered paths in bounded parallel chunks. Results are merged in
@@ -617,6 +648,92 @@ mod tests {
                 message.contains("non-UTF-8 source path"),
                 "first-walked entry's error must be reported: {message}"
             );
+        }
+    }
+
+    /// Review finding R5: a chunk flush failure must report the flush's own
+    /// (earliest) diagnostic, not a bound error manufactured by re-validating
+    /// the already-flushed chunk. Pre-fix, `validate_chunked(...)?`
+    /// propagated before `chunk.clear()`, so the walk's error handler
+    /// re-validated the flushed chunk: its passing entries were pushed into
+    /// `selected` a second time and, near the bound, that re-push crossed
+    /// the limit and swapped the failing entry's validation error for the
+    /// bound error. The sequential reference loop never re-validates.
+    ///
+    /// The crate's `cfg(test)` constants shrink the bound to 100 and the
+    /// walk chunk to 8 so the interaction is fixture-sized. readdir order
+    /// is filesystem-dependent (this dev box's tmpfs orders by insertion
+    /// history), so the failing entry's walk position q is detected first
+    /// and the assertion mirrors the sequential reference contract on the
+    /// actual order: q <= bound ⇒ the entry's own validation error is
+    /// earliest; q > bound ⇒ the bound error. On this box the fixture
+    /// (symlink inserted at creation rank 3) deterministically lands q=100,
+    /// inside the divergence window (i=4, S=96: 96+4 ≤ 100 < 96+8), which
+    /// is what makes the test red pre-fix here; on other filesystems the
+    /// oracle still holds and the window may or may not be exercised.
+    #[cfg(unix)]
+    #[test]
+    fn walk_flush_failure_reports_earliest_entry_not_bound() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        // A real directory inside the repo root but outside the walked source
+        // root: the symlink fails validate_source with "is not a regular
+        // file" (canonicalize follows the link; the target is a directory).
+        let lib = dir.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("marker.txt"), "x").unwrap();
+        // 103 valid files + the symlink = 104 applicable entries, so the
+        // failing entry's chunk is full mid-walk (the re-validation bug
+        // needs a mid-walk flush; a final partial chunk propagates cleanly).
+        for i in 0..103 {
+            if i == 3 {
+                symlink(lib.as_path(), src.join("bad.ts")).unwrap();
+            }
+            fs::write(src.join(format!("f{i:03}.ts")), "// x").unwrap();
+        }
+        let ctx = fixture_ctx(dir.path());
+
+        // Mirror the production walk (same raw WalkDir order, same filters)
+        // to locate the failing entry among applicable files.
+        let mut position = 0usize;
+        let mut found = false;
+        for entry in WalkDir::new(&src) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(dir.path()).unwrap();
+            let rel = path_to_posix(rel).unwrap();
+            if !applicable(&ctx, &rel) {
+                continue;
+            }
+            if rel == "src/bad.ts" {
+                found = true;
+                break;
+            }
+            position += 1;
+        }
+        assert!(found, "bad.ts must appear in walk order");
+        let (bound, chunk_size) = (MAX_SOURCE_FILES, WALK_CHUNK);
+        eprintln!(
+            "R5 fixture: bad.ts at walk position {position} (bound={bound}, chunk={chunk_size})"
+        );
+
+        let message = super::list_source_files(&ctx, EnumerateMode::Walk)
+            .expect_err("the walk must fail at bad.ts");
+        if position <= bound {
+            // Every entry before bad.ts is valid and within the bound, so
+            // bad.ts's own validation error is the earliest diagnostic.
+            assert!(
+                message.contains("src/bad.ts") && message.contains("is not a regular file"),
+                "bad.ts's own validation error must win, got: {message}"
+            );
+        } else {
+            // Valid entries crossed the bound before bad.ts was reached.
+            assert_eq!(message, MAX_SOURCE_FILES_ERROR);
         }
     }
 
