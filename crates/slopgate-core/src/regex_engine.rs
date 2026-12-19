@@ -547,9 +547,9 @@ struct ContributingFile {
 /// estimate stays under this keeps the peak of near-limit selections O(1)
 /// instead of O(limits × machine width). Selections far from the limits have
 /// tiny per-file retentions, so the cap never binds there and full
-/// parallelism is kept. Phase 1 cannot apply the same guard (file sizes are
-/// unknown before the read), but its per-worker transient is bounded by the
-/// 16 MiB per-file scan limit itself.
+/// parallelism is kept. Phase 1 applies the analogous guard through
+/// `PHASE_ONE_MEMORY_BUDGET`: wave-file sizes are known before dispatch
+/// (one fstat per file), so its worker count is capped the same way.
 const PHASE_TWO_MEMORY_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Worker ceiling from the worst contributing file's estimated retention.
@@ -562,6 +562,55 @@ fn phase_two_memory_cap(contributing: &[ContributingFile]) -> usize {
         .max()
         .unwrap_or(1);
     (PHASE_TWO_MEMORY_BUDGET / worst.max(1)).max(1)
+}
+
+/// Phase-1 memory-guard budget: the same 4 MiB envelope as the phase-2
+/// guard, applied to the parallel wave's sustained content retention. Each
+/// wave worker's read is bounded at `MAX_SOURCE_BYTES + 1` and its live
+/// retention is the file's own contents, so capping the worker count so
+/// the largest file's bounded read times the workers stays under this
+/// keeps near-limit parallel shapes O(1) instead of O(machine width).
+const PHASE_ONE_MEMORY_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Worker ceiling from the largest wave file's bounded read retention
+/// (`min(file size, MAX_SOURCE_BYTES + 1)` per file). Pure scheduling
+/// input: `map_limit` preserves input order for any worker count, so the
+/// violation output is identical at every value (SG-PERF-001). A worst
+/// size of zero (no wave files, or every file empty) never binds; anything
+/// larger floors the ceiling at one worker rather than dropping to zero.
+fn phase_one_memory_cap(sizes: &[usize]) -> usize {
+    match sizes.iter().copied().max() {
+        None | Some(0) => usize::MAX,
+        Some(worst) => (PHASE_ONE_MEMORY_BUDGET / worst).max(1),
+    }
+}
+
+/// Phase-1 wave worker count: the machine-width choice narrowed by the
+/// size-aware memory guard. Stats each wave file once (`fs::metadata`;
+/// paid only on the branch that dispatches a wave — the index-0 probe
+/// runs first, and an early-cancel shape never reaches here, so the extra
+/// syscalls cost nothing when no wave runs). A stat failure maps to
+/// `usize::MAX`, which is fail-closed: the ceiling floors to one worker.
+/// The index-0 file is excluded from the sizing: the probe scans it
+/// single-threaded and releases its contents before the wave starts, so
+/// it is never concurrent with wave retention.
+fn phase_one_wave_workers(
+    repo_root: &str,
+    wave_files: &[impl AsRef<str>],
+    machine_width: usize,
+) -> usize {
+    if machine_width <= 1 {
+        return 1;
+    }
+    let sizes: Vec<usize> = wave_files
+        .iter()
+        .map(|file| {
+            std::fs::metadata(Path::new(repo_root).join(file.as_ref()))
+                .map(|m| m.len().min(MAX_SOURCE_BYTES + 1) as usize)
+                .unwrap_or(usize::MAX)
+        })
+        .collect();
+    machine_width.min(phase_one_memory_cap(&sizes))
 }
 
 /// One file's walk, shared by both phases. `details` collects hit text only
@@ -876,11 +925,16 @@ pub fn scan_regex_checked(
             decided
         } else {
             let indices: Vec<usize> = (1..files.len()).collect();
+            // Size-aware wave cap: stat the wave files once and bound the
+            // concurrent content retention. Scheduling-only, like the
+            // phase-2 cap: the ordered merge replays identical facts at any
+            // worker count (SG-PERF-001).
+            let wave_workers = phase_one_wave_workers(&config.repo_root, &files[1..], workers);
             let mut collected = Vec::with_capacity(files.len());
             collected.push(first);
             collected.extend(crate::checkers::shared::map_limit(
                 &indices,
-                workers,
+                wave_workers,
                 |&index| {
                     scan_file_with_cancel(&cancel_after, &config.repo_root, files, &compiled, index)
                 },
@@ -1684,6 +1738,44 @@ staged = ["critical"]
         // Degenerate inputs never divide by zero and never return 0 workers.
         assert!(phase_two_memory_cap(&[]) >= 1);
         assert!(phase_two_memory_cap(&[file(0, 0)]) >= 1);
+    }
+
+    #[test]
+    fn phase_one_memory_cap_bounds_wave_retention() {
+        // Never binds: no wave files, or every file empty (zero retention).
+        assert_eq!(phase_one_memory_cap(&[]), usize::MAX);
+        assert_eq!(phase_one_memory_cap(&[0, 0]), usize::MAX);
+        // Typical tree (~2.7 KiB worst file): the ceiling sits far above any
+        // machine width, so the min() with the worker count never binds.
+        assert!(phase_one_memory_cap(&[2_752; 64]) > 16);
+        // Near-limit32 shape (~465 KiB bounded reads per file): the budget
+        // binds the wave to PHASE_ONE_MEMORY_BUDGET / 465_504 = 9 workers,
+        // below the 16-wide machine ceiling that would hold ~7.2 MiB of
+        // concurrent contents.
+        let per_file = 465_504;
+        assert_eq!(
+            phase_one_memory_cap(&[per_file; 32]),
+            PHASE_ONE_MEMORY_BUDGET / per_file
+        );
+        assert!(PHASE_ONE_MEMORY_BUDGET / per_file < 16);
+        // A file larger than the budget alone forces a sequential wave.
+        assert_eq!(phase_one_memory_cap(&[8 * 1024 * 1024]), 1);
+        // Fail-closed: a stat failure (usize::MAX) floors to one worker.
+        assert_eq!(phase_one_memory_cap(&[usize::MAX]), 1);
+    }
+
+    #[test]
+    fn phase_one_wave_workers_fail_closed_on_missing_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_str().expect("utf-8 tempdir path");
+        fs::write(dir.path().join("a.ts"), b"const x = 1;\n").unwrap();
+        fs::write(dir.path().join("b.ts"), b"const y = 2;\n").unwrap();
+        // Small existing files: the cap never binds, machine width kept.
+        assert_eq!(phase_one_wave_workers(root, &["a.ts", "b.ts"], 16), 16);
+        // A vanished file fails its stat: fail-closed to one worker.
+        assert_eq!(phase_one_wave_workers(root, &["a.ts", "gone.ts"], 16), 1);
+        // Machine width 1 short-circuits before any stat.
+        assert_eq!(phase_one_wave_workers(root, &["gone.ts"], 1), 1);
     }
 }
 
