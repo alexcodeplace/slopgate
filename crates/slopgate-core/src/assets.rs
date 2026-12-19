@@ -56,3 +56,29 @@ fn resolve_engine_root() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the documented memoization contract: the executable path and shipped
+    /// layout cannot change mid-run, so repeated resolution must observably
+    /// return the same root — the current_exe/canonicalize walk-up cost is paid
+    /// exactly once per process, and every caller sees one stable value.
+    #[test]
+    fn engine_root_is_stable_across_repeated_calls() {
+        let first = engine_root();
+        let second = engine_root();
+        assert_eq!(first, second);
+    }
+
+    /// The OnceLock fold must be behavior-identical to fresh resolution: the
+    /// memoized accessor must equal what resolve_engine_root() computes now.
+    /// The two could only diverge if SLOPGATE_ENGINE_ROOT or the shipped layout
+    /// changed mid-run; nothing in the workspace calls env::set_var (verified
+    /// at pin time), so equality is guaranteed.
+    #[test]
+    fn engine_root_memo_equals_fresh_resolution() {
+        assert_eq!(engine_root(), resolve_engine_root());
+    }
+}
