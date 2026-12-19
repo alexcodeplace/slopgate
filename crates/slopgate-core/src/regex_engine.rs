@@ -3,12 +3,15 @@
 
 use crate::config::ResolvedConfig;
 use crate::glob::CompiledGlobs;
+use crate::hash::hex;
 use crate::report::Violation;
 use crate::rules::packs::Pattern;
 use fancy_regex::{Regex, RegexBuilder};
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Process-local memoization of expensive, deterministic compile artifacts.
@@ -464,10 +467,19 @@ fn violation_text(line: &str) -> String {
         .collect()
 }
 
+/// File-local limit test. A file whose own contribution crosses a limit
+/// decides the violation by itself: the merge's cumulative counters grow
+/// monotonically from ≥ 0, so the limit error fires at or before this file —
+/// later files in order can never influence the outcome.
+fn crossed_local_limits(hit_count: usize, excerpt_bytes: usize) -> bool {
+    hit_count > crate::protocol::MAX_DIAGNOSTICS || excerpt_bytes > 16 * 1024 * 1024
+}
+
 /// Phase-1 (bounded collection) per-file outcome: compact facts that let the
 /// ordered merge replay the sequential scan's exact limit/error decisions —
 /// no finding text is buffered during parallel collection, and every counter
 /// is bounded by the scan's own limits.
+#[derive(Default)]
 struct FileScanFacts {
     /// Formatted "source {file:?}: …" diagnostic; accumulated in file order.
     read_error: Option<String>,
@@ -485,6 +497,11 @@ struct FileScanFacts {
     /// monotonically from ≥ 0).
     hit_count: usize,
     excerpt_bytes: usize,
+    /// sha256 (hex) of the file contents, recorded for hit-carrying files so
+    /// phase 2 can prove the file did not change between phases (fail-closed
+    /// TOCTOU guard). `None` for clean files and for limit-crossing files,
+    /// which decide the violation without phase 2.
+    content_fingerprint: Option<String>,
 }
 
 /// Phase-2 (detail collection) per-file outcome, requested only for files the
@@ -503,6 +520,9 @@ struct FileScanDetails {
 /// One file's walk, shared by both phases. `details` collects hit text only
 /// when requested (phase 2); phase 1 passes `None` and receives compact facts,
 /// stopping at the file-local bound (the violation is already decided there).
+/// `cancel` (phase 1 only) carries the shared cancel atomic plus this file's
+/// index: the walk truncates itself once a lower-indexed file has decided the
+/// violation, because the ordered merge never consults files past the decider.
 /// Pure function of (file, compiled rules): safe on worker threads;
 /// determinism is restored by the ordered merge in the caller.
 fn scan_file_walk(
@@ -511,6 +531,7 @@ fn scan_file_walk(
     file_count: usize,
     compiled: &[CompiledPattern<'_>],
     mut details: Option<&mut Vec<(usize, Vec<LineHit>)>>,
+    cancel: Option<(&AtomicUsize, usize)>,
 ) -> FileScanFacts {
     let mut facts = FileScanFacts {
         read_error: None,
@@ -519,6 +540,7 @@ fn scan_file_walk(
         bytes_before_match_error: 0,
         hit_count: 0,
         excerpt_bytes: 0,
+        content_fingerprint: None,
     };
     let path = Path::new(repo_root).join(file);
     let read = (|| -> Result<String, String> {
@@ -540,15 +562,28 @@ fn scan_file_walk(
             return facts;
         }
     };
+    // Dead-on-arrival check: a lower-indexed file may have published its
+    // limit crossing while this worker was blocked on I/O. Default facts
+    // are exactly what the claim-time skip produces, and the merge never
+    // consults files after the decider, so truncating here is unobservable.
+    if cancel.is_some_and(|(cancel_after, index)| index > cancel_after.load(Ordering::Relaxed)) {
+        return FileScanFacts::default();
+    }
     if contents.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
         facts.read_error = Some(format!(
             "source {file:?}: line exceeds 1 MiB regex scan limit"
         ));
         return facts;
     }
-    let lines: Vec<&str> = contents.split('\n').collect();
+    // Lazy line iteration: collecting split's output pins a Vec of one
+    // (pointer, length) pair per line — up to ~16 MiB for a newline-filled
+    // 1 MiB file — multiplied by concurrent workers. The prefilter only needs
+    // the line count, which split('\n') defines as the number of '\n'
+    // characters plus one.
+    let line_count = contents.matches('\n').count() + 1;
     let is_test_file = crate::enumerate::is_test_file(file);
     let recording = details.is_some();
+    let mut aborted = false;
 
     'rules: for (rule_index, cp) in compiled.iter().enumerate() {
         let p = cp.pattern;
@@ -563,13 +598,24 @@ fn scan_file_walk(
         }
         // Amortize the extra whole-file search over multiline inputs. Read
         // and size-limit checks above still run even if no rule can match.
-        if cp.re.should_prefilter_file(lines.len(), file_count) && !cp.re.may_match_file(&contents)
-        {
+        if cp.re.should_prefilter_file(line_count, file_count) && !cp.re.may_match_file(&contents) {
             continue;
         }
 
         let mut per_file: Vec<LineHit> = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in contents.split('\n').enumerate() {
+            // Mid-scan abort: once a lower-indexed file has decided the
+            // violation, this file sits past the decider and the merge will
+            // never read its facts, so truncating cannot change the outcome.
+            // The mask keeps the common path to one predictable branch per
+            // line (the atomic loads only once per 1024 lines, and files
+            // shorter than the interval never load it at all).
+            if cancel.is_some_and(|(cancel_after, index)| {
+                (i & 1023) == 1023 && index > cancel_after.load(Ordering::Relaxed)
+            }) {
+                aborted = true;
+                break 'rules;
+            }
             let matched = match cp.re.is_match(line) {
                 Ok(matched) => matched,
                 Err(error) => {
@@ -586,7 +632,7 @@ fn scan_file_walk(
                 if recording {
                     per_file.push(LineHit {
                         line: (i + 1) as u32,
-                        text: (*line).to_string(),
+                        text: line.to_string(),
                     });
                 }
                 // Phase-1 bound: once this file alone crosses a limit, the
@@ -594,10 +640,7 @@ fn scan_file_walk(
                 // crosses at or before this point, so the reported counters
                 // decide the violation on their own. Phase 2 never reaches
                 // this branch: the merge proved no violation is possible.
-                if !recording
-                    && (facts.hit_count > crate::protocol::MAX_DIAGNOSTICS
-                        || facts.excerpt_bytes > 16 * 1024 * 1024)
-                {
+                if !recording && crossed_local_limits(facts.hit_count, facts.excerpt_bytes) {
                     break 'rules;
                 }
             }
@@ -610,6 +653,20 @@ fn scan_file_walk(
             }
         }
     }
+    // Content fingerprint for the phase-2 fail-closed guard (both phases):
+    // recorded for hit-carrying files whose limits did not fire. A
+    // limit-crossing file decides the violation without phase 2, and an
+    // aborted file sits past the decider the merge already returned at, so
+    // hashing either would be wasted work; read/match errors returned above
+    // never get here, and clean files carry no hits to prove.
+    if facts.hit_count > 0
+        && !aborted
+        && !crossed_local_limits(facts.hit_count, facts.excerpt_bytes)
+    {
+        let mut h = Sha256::new();
+        h.update(contents.as_bytes());
+        facts.content_fingerprint = Some(hex(&h.finalize()));
+    }
     facts
 }
 
@@ -621,11 +678,59 @@ fn scan_file_details(
     file: &str,
     file_count: usize,
     compiled: &[CompiledPattern<'_>],
+    expected_fingerprint: Option<&str>,
 ) -> FileScanDetails {
     let mut hits: Vec<(usize, Vec<LineHit>)> = Vec::new();
-    let facts = scan_file_walk(repo_root, file, file_count, compiled, Some(&mut hits));
-    let anomaly = facts.read_error.or(facts.match_error);
+    // Phase 2 runs only for trees the merge proved non-fatal: no cancel can
+    // fire there, so the walk takes no cancel slot.
+    let facts = scan_file_walk(repo_root, file, file_count, compiled, Some(&mut hits), None);
+    let anomaly = facts.read_error.or(facts.match_error).or_else(|| {
+        // TOCTOU guard: phase 1 proved this file non-fatal and hit-carrying
+        // and recorded its content hash. The rescan must observe the same
+        // content — a different fingerprint, or hits that vanished from a
+        // file phase 1 proved dirty, means a concurrent writer replaced the
+        // file between phases. Fail closed instead of reporting a silently
+        // wrong (clean) result.
+        match (&facts.content_fingerprint, expected_fingerprint) {
+            (Some(current), Some(expected)) if current == expected => None,
+            (_, Some(_)) => Some(format!("source {file:?} changed between scan phases")),
+            _ => None,
+        }
+    });
     FileScanDetails { hits, anomaly }
+}
+
+/// Phase-1 worker body with the early-cancel protocol: a file that starts
+/// after some earlier-indexed file crossed a local limit returns empty facts
+/// (the merge fires the limit error at or before the crossing file, so later
+/// files can never influence the outcome). Files at or before the crossing
+/// index keep complete facts, keeping every decision bit-identical. The walk
+/// also polls the cancel atomically mid-scan, so a file already in flight
+/// truncates instead of finishing its remaining lines once a lower-indexed
+/// file has decided the violation — its truncated facts belong to files the
+/// merge never consults, so every decision stays bit-identical.
+fn scan_file_with_cancel(
+    cancel_after: &AtomicUsize,
+    repo_root: &str,
+    files: &[String],
+    compiled: &[CompiledPattern<'_>],
+    index: usize,
+) -> FileScanFacts {
+    if index > cancel_after.load(Ordering::Acquire) {
+        return FileScanFacts::default();
+    }
+    let facts = scan_file_walk(
+        repo_root,
+        &files[index],
+        files.len(),
+        compiled,
+        None,
+        Some((cancel_after, index)),
+    );
+    if crossed_local_limits(facts.hit_count, facts.excerpt_bytes) {
+        cancel_after.fetch_min(index, Ordering::Release);
+    }
+    facts
 }
 
 /// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`. Per-file
@@ -679,14 +784,48 @@ pub fn scan_regex_checked(
     } else {
         1
     };
+    // Index-granular early cancel: once a file's own contribution crosses a
+    // limit, every later-indexed file is irrelevant (the merge fires at or
+    // before the crossing file), so workers skip them instead of scanning
+    // the rest of the tree. Files at or before the crossing index keep
+    // complete facts, so the merge decision is bit-identical either way.
+    let cancel_after = AtomicUsize::new(usize::MAX);
     let facts: Vec<FileScanFacts> = if workers > 1 {
-        crate::checkers::shared::map_limit(files, workers, |file| {
-            scan_file_walk(&config.repo_root, file, files.len(), &compiled, None)
-        })
+        // Order-preserving probe: the sequential reference reads files in
+        // index order and returns at the first violation, so a limit crossed
+        // by the FIRST file decides the whole scan before any other file is
+        // read. Scanning index 0 single-threaded first reproduces that
+        // ordering exactly: when it crosses, every remaining index sits past
+        // the decider and the parallel wave is skipped entirely (no threads
+        // spawn, no later file is even read). When it does not cross, the
+        // probe costs one file scan the wave would have done anyway — the
+        // loss is bounded by a single file's scan time while the wave still
+        // parallelizes the remaining n−1 files, which amortizes to
+        // negligible on large selections.
+        let first = scan_file_with_cancel(&cancel_after, &config.repo_root, files, &compiled, 0);
+        if cancel_after.load(Ordering::Acquire) == 0 {
+            let mut decided = Vec::with_capacity(files.len());
+            decided.push(first);
+            decided.extend((1..files.len()).map(|_| FileScanFacts::default()));
+            decided
+        } else {
+            let indices: Vec<usize> = (1..files.len()).collect();
+            let mut collected = Vec::with_capacity(files.len());
+            collected.push(first);
+            collected.extend(crate::checkers::shared::map_limit(
+                &indices,
+                workers,
+                |&index| {
+                    scan_file_with_cancel(&cancel_after, &config.repo_root, files, &compiled, index)
+                },
+            ));
+            collected
+        }
     } else {
-        files
-            .iter()
-            .map(|file| scan_file_walk(&config.repo_root, file, files.len(), &compiled, None))
+        (0..files.len())
+            .map(|index| {
+                scan_file_with_cancel(&cancel_after, &config.repo_root, files, &compiled, index)
+            })
             .collect()
     };
 
@@ -698,7 +837,7 @@ pub fn scan_regex_checked(
     // proceed to detail collection.
     let mut cum_hits = 0usize;
     let mut cum_bytes = 0usize;
-    let mut contributing: Vec<usize> = Vec::new();
+    let mut contributing: Vec<(usize, Option<String>)> = Vec::new();
     for (index, facts) in facts.into_iter().enumerate() {
         if let Some(error) = facts.match_error {
             if cum_hits.saturating_add(facts.hits_before_match_error)
@@ -723,7 +862,9 @@ pub fn scan_regex_checked(
             ]);
         }
         if facts.hit_count > 0 {
-            contributing.push(index);
+            // Carry the phase-1 content fingerprint so phase 2 can prove the
+            // file did not change between phases (fail-closed TOCTOU guard).
+            contributing.push((index, facts.content_fingerprint));
         }
     }
 
@@ -741,19 +882,35 @@ pub fn scan_regex_checked(
             1
         };
         let details: Vec<(usize, FileScanDetails)> = if detail_workers > 1 {
-            crate::checkers::shared::map_limit(&contributing, detail_workers, |&index| {
-                (
-                    index,
-                    scan_file_details(&config.repo_root, &files[index], files.len(), &compiled),
-                )
-            })
+            crate::checkers::shared::map_limit(
+                &contributing,
+                detail_workers,
+                |&(index, ref fingerprint)| {
+                    (
+                        index,
+                        scan_file_details(
+                            &config.repo_root,
+                            &files[index],
+                            files.len(),
+                            &compiled,
+                            fingerprint.as_deref(),
+                        ),
+                    )
+                },
+            )
         } else {
             contributing
                 .iter()
-                .map(|&index| {
+                .map(|&(index, ref fingerprint)| {
                     (
                         index,
-                        scan_file_details(&config.repo_root, &files[index], files.len(), &compiled),
+                        scan_file_details(
+                            &config.repo_root,
+                            &files[index],
+                            files.len(),
+                            &compiled,
+                            fingerprint.as_deref(),
+                        ),
                     )
                 })
                 .collect()
@@ -1030,6 +1187,145 @@ staged = ["high"]
         let mut config = resolve_config_str(toml).unwrap();
         config.repo_root = root.to_string_lossy().into_owned();
         config
+    }
+
+    /// Maintainer review issue 1 (TOCTOU false clean): phase 1 proved a file
+    /// dirty and recorded its content fingerprint; a concurrent writer
+    /// replacing the file between phases must fail the scan closed instead of
+    /// reporting phase 1's now-stale result.
+    #[test]
+    fn phase_two_fails_closed_when_content_changed_between_phases() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let path = root.join("src/race.ts");
+        fs::write(&path, "const x = foo as any;\n").unwrap();
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let compiled: Vec<CompiledPattern<'_>> = config
+            .patterns
+            .iter()
+            .map(|p| CompiledPattern {
+                pattern: p,
+                re: compile_matcher(&p.pattern, p.flags.as_deref().unwrap_or("")).unwrap(),
+                include: CompiledGlobs::new(p.include_globs.as_deref().unwrap_or(&[])).unwrap(),
+                exclude: CompiledGlobs::new(p.exclude_globs.as_deref().unwrap_or(&[])).unwrap(),
+            })
+            .collect();
+        let root_str = root.to_string_lossy().into_owned();
+        let rel = "src/race.ts";
+
+        let facts = scan_file_walk(&root_str, rel, 1, &compiled, None, None);
+        assert!(facts.hit_count > 0, "fixture content must match a rule");
+        let fingerprint = facts
+            .content_fingerprint
+            .clone()
+            .expect("hit-carrying file records a fingerprint");
+
+        // Unchanged content: phase 2 stays silent and reproduces the hits.
+        let detail = scan_file_details(&root_str, rel, 1, &compiled, Some(&fingerprint));
+        assert!(detail.anomaly.is_none());
+        assert!(!detail.hits.is_empty());
+
+        // Replaced with different dirty content: the fingerprint proves the
+        // swap, so the scan must fail closed.
+        fs::write(&path, "const y = bar as any;\n").unwrap();
+        let detail = scan_file_details(&root_str, rel, 1, &compiled, Some(&fingerprint));
+        assert!(detail.anomaly.is_some(), "changed content must fail closed");
+
+        // Replaced with clean content: phase 1 proved the file dirty, so
+        // vanished hits are equally fatal.
+        fs::write(&path, "const y = 1;\n").unwrap();
+        let detail = scan_file_details(&root_str, rel, 1, &compiled, Some(&fingerprint));
+        assert!(detail.anomaly.is_some(), "vanished hits must fail closed");
+    }
+
+    /// Maintainer review issue 2 companion: dropping the eager line-vector
+    /// collection must not shift or drop hit line numbers deep in a large
+    /// file (the lazy split iterates identically; only the Vec is gone).
+    #[test]
+    fn lazy_line_iteration_keeps_hit_line_numbers() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut contents = String::new();
+        for i in 0..50_000 {
+            contents.push_str(&format!("const clean_{i} = {i};\n"));
+        }
+        contents.push_str("const x = foo as any;\n");
+        fs::write(root.join("src/many.ts"), &contents).unwrap();
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let findings = scan_regex(&config, &["src/many.ts".to_string()], false);
+        let hit = findings
+            .iter()
+            .find(|v| v.full_line == "const x = foo as any;")
+            .expect("deep hit must be found");
+        assert_eq!(hit.line, 50_001);
+    }
+
+    /// Maintainer review issue 3: the index-granular early cancel must not
+    /// change the outcome — the first file alone crosses the finding limit,
+    /// later files are skipped, and the fixed limit error still fires.
+    #[test]
+    fn early_cancel_reports_the_limit_error_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut hot = String::new();
+        for _ in 0..(crate::protocol::MAX_DIAGNOSTICS + 1) {
+            hot.push_str("const x = foo as any;\n");
+        }
+        fs::write(root.join("src/a.ts"), &hot).unwrap();
+        let mut files = vec!["src/a.ts".to_string()];
+        for i in 0..40 {
+            let name = format!("src/clean_{i}.ts");
+            fs::write(root.join(&name), "const clean = 1;\n").unwrap();
+            files.push(name);
+        }
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let errors = scan_regex_checked(&config, &files, false).unwrap_err();
+        assert_eq!(
+            errors,
+            vec!["regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()]
+        );
+    }
+
+    /// Maintainer review issue 3 companion: the deciding file does not have
+    /// to be the first one. A limit crossed at a later index still decides
+    /// the scan (the ordered merge fires there), and files after the decider
+    /// — including ones carrying hits that would extend the report if the
+    /// merge consulted them — cannot change the outcome. Pins the
+    /// cancel/abort invariant: skipped or truncated facts are unobservable.
+    #[test]
+    fn mid_tree_violation_reports_limit_error_regardless_of_later_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.ts"), "const x = foo as any;\n").unwrap();
+        let mut hot = String::new();
+        for _ in 0..(crate::protocol::MAX_DIAGNOSTICS + 1) {
+            hot.push_str("const x = foo as any;\n");
+        }
+        fs::write(root.join("src/b.ts"), &hot).unwrap();
+        let mut files = vec!["src/a.ts".to_string(), "src/b.ts".to_string()];
+        for i in 0..31 {
+            let name = format!("src/clean_{i}.ts");
+            let mut dirty = String::new();
+            for _ in 0..64 {
+                dirty.push_str("const x = foo as any;\n");
+            }
+            fs::write(root.join(&name), &dirty).unwrap();
+            files.push(name);
+        }
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let errors = scan_regex_checked(&config, &files, false).unwrap_err();
+        assert_eq!(
+            errors,
+            vec!["regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()]
+        );
     }
 }
 

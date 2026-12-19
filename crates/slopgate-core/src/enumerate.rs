@@ -157,6 +157,7 @@ pub fn list_source_files(
                 // order as the sequential loop.
                 const WALK_CHUNK: usize = 4096;
                 let mut chunk: Vec<String> = Vec::with_capacity(WALK_CHUNK);
+                let mut walk_error: Option<String> = None;
                 for entry in WalkDir::new(configured).into_iter().filter_entry(|entry| {
                     !(entry.file_type().is_dir()
                         && entry
@@ -164,27 +165,53 @@ pub fn list_source_files(
                             .to_str()
                             .is_some_and(|name| ctx.skip_dirs.contains(name)))
                 }) {
-                    let entry =
-                        entry.map_err(|error| format!("source enumeration failed: {error}"))?;
-                    if entry.file_type().is_dir() {
-                        continue;
-                    }
-                    let rel = entry
-                        .path()
-                        .strip_prefix(&ctx.repo_root)
-                        .map_err(|error| format!("source root mismatch: {error}"))?;
-                    let rel = path_to_posix(rel)?;
-                    if !applicable(ctx, &rel) {
-                        continue;
-                    }
-                    chunk.push(rel);
-                    if chunk.len() >= WALK_CHUNK {
-                        validate_chunked(&root, &chunk, &mut selected)?;
-                        chunk.clear();
-                        if selected.len() > 1_000_000 {
-                            return Err("source enumeration exceeds one million files".into());
+                    // Per-entry processing, isolated so an in-walk failure
+                    // (enumeration error, root mismatch, non-UTF-8 path) can
+                    // flush the pending chunk before propagating: chunk
+                    // entries precede this one in walk order, so their
+                    // diagnostics must win, exactly like the sequential
+                    // per-entry loop in the reference implementation.
+                    let outcome = (|| -> Result<(), String> {
+                        let entry =
+                            entry.map_err(|error| format!("source enumeration failed: {error}"))?;
+                        if entry.file_type().is_dir() {
+                            return Ok(());
                         }
+                        let rel = entry
+                            .path()
+                            .strip_prefix(&ctx.repo_root)
+                            .map_err(|error| format!("source root mismatch: {error}"))?;
+                        let rel = path_to_posix(rel)?;
+                        if !applicable(ctx, &rel) {
+                            return Ok(());
+                        }
+                        chunk.push(rel);
+                        if chunk.len() >= WALK_CHUNK {
+                            validate_chunked(&root, &chunk, &mut selected)?;
+                            chunk.clear();
+                            if selected.len() > 1_000_000 {
+                                return Err("source enumeration exceeds one million files".into());
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = outcome {
+                        // Report the earliest diagnostic in walk order:
+                        // validate pending (earlier) entries first; if they
+                        // are clean, the in-walk error itself is earliest.
+                        match validate_chunked(&root, &chunk, &mut selected) {
+                            Err(chunk_error) => walk_error = Some(chunk_error),
+                            Ok(()) if selected.len() > 1_000_000 => {
+                                walk_error =
+                                    Some("source enumeration exceeds one million files".into());
+                            }
+                            Ok(()) => walk_error = Some(error),
+                        }
+                        break;
                     }
+                }
+                if let Some(error) = walk_error {
+                    return Err(error);
                 }
                 if !chunk.is_empty() {
                     validate_chunked(&root, &chunk, &mut selected)?;
@@ -524,5 +551,53 @@ mod tests {
         assert!(is_test_file("src/a/foo.test.tsx"));
         assert!(!is_test_file("src/a/foo.ts"));
         assert!(!is_test_file("src/a/foo.testing.ts"));
+    }
+
+    /// Maintainer review issue 4 (diagnostic order): a dangling symlink
+    /// pending chunk validation plus a non-UTF-8 filename later in the walk
+    /// must report whichever entry the filesystem hands over first — the
+    /// earliest failure in walk order, matching the sequential reference
+    /// loop. Pre-fix, the in-walk error preempted the pending chunk.
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_earliest_failure_in_walk_order() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing.ts"), src.join("dangling.ts")).unwrap();
+        let bad = OsStr::from_bytes(b"bad\xff.ts");
+        fs::write(src.join(bad), "const x = 1;\n").unwrap();
+        let ctx = fixture_ctx(dir.path());
+
+        // readdir order is filesystem-dependent: determine which of the two
+        // entries the walk visits first, then require the matching error.
+        let mut dangling_first = false;
+        for entry in WalkDir::new(&src) {
+            let name = entry.unwrap().file_name().to_owned();
+            if name == OsStr::new("dangling.ts") {
+                dangling_first = true;
+                break;
+            }
+            if name.as_bytes() == b"bad\xff.ts" {
+                break;
+            }
+        }
+
+        let message =
+            super::list_source_files(&ctx, EnumerateMode::Walk).expect_err("walk must fail");
+        if dangling_first {
+            assert!(
+                message.contains("cannot be read"),
+                "earlier dangling-symlink error must win: {message}"
+            );
+        } else {
+            assert!(
+                message.contains("non-UTF-8 source path"),
+                "first-walked entry's error must be reported: {message}"
+            );
+        }
     }
 }
