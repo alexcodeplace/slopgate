@@ -268,8 +268,11 @@ fn validate_source(root: &Path, rel: &str) -> Result<(), String> {
 /// one-million-file fixture is not viable in unit tests). The override
 /// applies only to this crate's own test build — dependent crates and
 /// integration tests compile the lib without `cfg(test)`, so the
-/// production values are unchanged. Every walk-mode fixture in this
-/// crate's tests must stay below `MAX_SOURCE_FILES` applicable files.
+/// production values are unchanged. Ordinary walk-mode fixtures in
+/// this crate's tests must stay below `MAX_SOURCE_FILES` applicable
+/// files; the R5 flush-restructure fixture below deliberately
+/// EXCEEDS the bound (104 applicable files vs 100) — that is the
+/// interaction under test, not an oversight.
 #[cfg(not(test))]
 const MAX_SOURCE_FILES: usize = 1_000_000;
 #[cfg(not(test))]
@@ -662,8 +665,10 @@ mod tests {
     ///
     /// The crate's `cfg(test)` constants shrink the bound to 100 and the
     /// walk chunk to 8 so the interaction is fixture-sized. readdir order
-    /// is filesystem-dependent (this dev box's tmpfs orders by insertion
-    /// history), so the failing entry's walk position q is detected first
+    /// is filesystem-dependent (measured on this dev box's tmpfs: entries
+    /// come back in REVERSE creation order — a symlink created at rank 3
+    /// of 104 surfaces at walk position q = 103 − rank, empirically
+    /// q=100), so the failing entry's walk position q is detected first
     /// and the assertion mirrors the sequential reference contract on the
     /// actual order: q <= bound ⇒ the entry's own validation error is
     /// earliest; q > bound ⇒ the bound error. On this box the fixture
