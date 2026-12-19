@@ -1412,6 +1412,35 @@ staged = ["high"]
         );
     }
 
+    /// Boundary companion to the limit-crossing tests above: every limit
+    /// check compares with a strict `>` (the per-file `crossed_local_limits`
+    /// and the ordered merge's cumulative counters), so a selection with
+    /// exactly MAX_DIAGNOSTICS findings is legal and must scan clean — the
+    /// sibling tests only pin the crossing side (MAX_DIAGNOSTICS + 1 hits
+    /// in one file). A `>=` flip would turn legitimate limit-adjacent trees
+    /// into hard errors. One hit line matches exactly one baseline rule
+    /// (as-any-cast), so lines and findings are 1:1.
+    #[test]
+    fn exactly_max_diagnostics_single_file_stays_under_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut contents = String::new();
+        for _ in 0..crate::protocol::MAX_DIAGNOSTICS {
+            contents.push_str("const x = foo as any;\n");
+        }
+        fs::write(root.join("src/a.ts"), &contents).unwrap();
+
+        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let files = vec!["src/a.ts".to_string()];
+        let findings = scan_regex(&config, &files, false);
+        assert_eq!(
+            findings.len(),
+            crate::protocol::MAX_DIAGNOSTICS,
+            "a tree at exactly the finding limit must not trigger the limit error"
+        );
+    }
+
     /// REVIEW-LOG E4 robustness: stress the true mid-scan truncation race.
     /// The existing cancel tests exercise the deterministic claim-time path
     /// (the decider publishes before later files start, so they skip

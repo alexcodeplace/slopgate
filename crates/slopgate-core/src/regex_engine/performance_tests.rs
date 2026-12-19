@@ -343,6 +343,56 @@ fn parallel_selection_limit_error_is_deterministic() {
 }
 
 #[test]
+fn parallel_exact_limit_selection_stays_under_the_limit() {
+    // Boundary companion to parallel_selection_limit_error_is_deterministic
+    // (which pins the far side, 40 × 300 = 12 000): 40 files × 250 findings
+    // is exactly MAX_DIAGNOSTICS and ≥32 files engages the parallel path.
+    // The probe pattern is the only configured rule (resolve_config_str
+    // defaults baseline to empty), so each hit line contributes one finding.
+    // At the exact boundary no file crosses locally, no cancel publishes,
+    // and the cumulative merge check (strict `>`) must let the full
+    // selection report all 10 000 findings — a `>=` flip would error a
+    // legal tree.
+    let dir = tempfile::TempDir::new().unwrap();
+    let files = limit_tree(dir.path(), 40, crate::protocol::MAX_DIAGNOSTICS / 40);
+    let config = probe_config(
+        dir.path(),
+        serde_json::json!({"id":"probe","severity":"high","resolution":"r","pattern":"TODO"}),
+    );
+    let findings = scan_regex_checked(&config, &files, false).unwrap();
+    assert_eq!(
+        findings.len(),
+        crate::protocol::MAX_DIAGNOSTICS,
+        "40 × 250 = MAX_DIAGNOSTICS exactly: the parallel selection must stay clean"
+    );
+}
+
+#[test]
+fn split_selection_crossing_by_one_reports_the_merge_error() {
+    // The crossing side of the same boundary through the MERGE path only:
+    // 5 000 + 5 001 hits keep every file under the per-file local limit, so
+    // crossed_local_limits never fires and no cancel can publish — the
+    // ordered merge's cumulative counter (strict `>`) is the sole decider.
+    // Pins the byte-exact limit error on that path.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let line = "TODO: implement\n";
+    let half = crate::protocol::MAX_DIAGNOSTICS / 2;
+    std::fs::write(dir.path().join("src/a.ts"), line.repeat(half)).unwrap();
+    std::fs::write(dir.path().join("src/b.ts"), line.repeat(half + 1)).unwrap();
+    let files = vec!["src/a.ts".to_string(), "src/b.ts".to_string()];
+    let config = probe_config(
+        dir.path(),
+        serde_json::json!({"id":"probe","severity":"high","resolution":"r","pattern":"TODO"}),
+    );
+    let errors = scan_regex_checked(&config, &files, false).unwrap_err();
+    assert_eq!(
+        errors,
+        vec!["regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()]
+    );
+}
+
+#[test]
 fn parallel_limit_error_masks_earlier_read_errors() {
     // Invalid UTF-8 first: accumulates a read error; later files cross the
     // finding limit. Sequential semantics: the limit error masks accumulated
