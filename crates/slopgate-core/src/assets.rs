@@ -61,10 +61,12 @@ fn resolve_engine_root() -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Pins the documented memoization contract: the executable path and shipped
-    /// layout cannot change mid-run, so repeated resolution must observably
-    /// return the same root — the current_exe/canonicalize walk-up cost is paid
-    /// exactly once per process, and every caller sees one stable value.
+    /// Pins the observable memoization contract: the executable path and
+    /// shipped layout cannot change mid-run, so repeated resolution must
+    /// return the same root and every caller sees one stable value. The
+    /// walk-up cost being paid at most once per process is structural (the
+    /// OnceLock fold) and not observable from value-equality alone — an
+    /// implementation that re-resolved per call would also pass these pins.
     #[test]
     fn engine_root_is_stable_across_repeated_calls() {
         let first = engine_root();
