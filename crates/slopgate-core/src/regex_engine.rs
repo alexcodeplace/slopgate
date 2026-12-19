@@ -585,7 +585,19 @@ fn scan_file_walk(
     let path = Path::new(repo_root).join(file);
     let read = (|| -> Result<String, String> {
         let handle = std::fs::File::open(&path).map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
+        // Pre-size the buffer from the open handle's metadata — an fstat on
+        // the already-open fd, no extra syscall. `read_to_end` on a fresh
+        // Vec grows geometrically and transiently holds the old plus the
+        // new buffer (up to ~1.7x the file size per worker); near-limit
+        // parallel phase-1 shapes multiply that churn by machine width. The
+        // capacity is only a hint: a file that grows past it still reads to
+        // completion (read_to_end regrows), and the take bound caps any
+        // single allocation at 16 MiB + 1.
+        let size_hint = handle
+            .metadata()
+            .map(|m| m.len().min(MAX_SOURCE_BYTES + 1) as usize)
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(size_hint);
         handle
             .take(MAX_SOURCE_BYTES + 1)
             .read_to_end(&mut bytes)
