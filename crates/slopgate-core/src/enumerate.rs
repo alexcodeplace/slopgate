@@ -134,7 +134,7 @@ pub fn list_source_files(
                 }
             }
             let mut selected = Vec::new();
-            validate_chunked(&root, &candidates, &mut selected)?;
+            validate_chunked(&root, &candidates, &mut selected, None)?;
             selected
         }
         EnumerateMode::Walk => {
@@ -152,9 +152,9 @@ pub fn list_source_files(
                 // The walk itself stays sequential (deterministic entry order
                 // and in-order IO diagnostics). Only the per-entry filesystem
                 // validation is distributed, in chunks, so the first failing
-                // entry in walk order is still the reported one and the
-                // one-million-file bound is checked between chunks in the same
-                // order as the sequential loop.
+                // entry in walk order is still the reported one; the
+                // one-million-file bound is enforced per entry inside chunk
+                // validation, in the same order as the sequential loop.
                 const WALK_CHUNK: usize = 4096;
                 let mut chunk: Vec<String> = Vec::with_capacity(WALK_CHUNK);
                 let mut walk_error: Option<String> = None;
@@ -187,10 +187,10 @@ pub fn list_source_files(
                         }
                         chunk.push(rel);
                         if chunk.len() >= WALK_CHUNK {
-                            validate_chunked(&root, &chunk, &mut selected)?;
+                            validate_chunked(&root, &chunk, &mut selected, Some(MAX_SOURCE_FILES))?;
                             chunk.clear();
-                            if selected.len() > 1_000_000 {
-                                return Err("source enumeration exceeds one million files".into());
+                            if selected.len() > MAX_SOURCE_FILES {
+                                return Err(MAX_SOURCE_FILES_ERROR.into());
                             }
                         }
                         Ok(())
@@ -199,11 +199,11 @@ pub fn list_source_files(
                         // Report the earliest diagnostic in walk order:
                         // validate pending (earlier) entries first; if they
                         // are clean, the in-walk error itself is earliest.
-                        match validate_chunked(&root, &chunk, &mut selected) {
+                        match validate_chunked(&root, &chunk, &mut selected, Some(MAX_SOURCE_FILES))
+                        {
                             Err(chunk_error) => walk_error = Some(chunk_error),
-                            Ok(()) if selected.len() > 1_000_000 => {
-                                walk_error =
-                                    Some("source enumeration exceeds one million files".into());
+                            Ok(()) if selected.len() > MAX_SOURCE_FILES => {
+                                walk_error = Some(MAX_SOURCE_FILES_ERROR.into());
                             }
                             Ok(()) => walk_error = Some(error),
                         }
@@ -214,10 +214,10 @@ pub fn list_source_files(
                     return Err(error);
                 }
                 if !chunk.is_empty() {
-                    validate_chunked(&root, &chunk, &mut selected)?;
+                    validate_chunked(&root, &chunk, &mut selected, Some(MAX_SOURCE_FILES))?;
                 }
-                if selected.len() > 1_000_000 {
-                    return Err("source enumeration exceeds one million files".into());
+                if selected.len() > MAX_SOURCE_FILES {
+                    return Err(MAX_SOURCE_FILES_ERROR.into());
                 }
             }
             selected
@@ -244,21 +244,37 @@ fn validate_source(root: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The discovery bound is part of the walk-mode contract; the message is
+/// fixed and callers/tests match it exactly.
+const MAX_SOURCE_FILES: usize = 1_000_000;
+const MAX_SOURCE_FILES_ERROR: &str = "source enumeration exceeds one million files";
+
 /// Validate discovered paths in bounded parallel chunks. Results are merged in
 /// input order, so the first failing path in walk order is the one reported and
 /// passing paths extend `selected` in order — identical observable behavior to
 /// the sequential per-entry loop, minus serialized canonicalize syscalls.
 /// Small selections stay sequential to avoid thread-spawn overhead.
+///
+/// `limit` reproduces the reference loop's per-entry bound check: after each
+/// push, crossing `limit` returns the bound error immediately, so a crossing
+/// at entry k outranks validation failures at later entries, while an earlier
+/// entry's validation failure still outranks the crossing. Walk mode passes
+/// Some(MAX_SOURCE_FILES); staged mode has no bound in the reference and
+/// passes None.
 fn validate_chunked(
     root: &Path,
     candidates: &[String],
     selected: &mut Vec<String>,
+    limit: Option<usize>,
 ) -> Result<(), String> {
     const PARALLEL_THRESHOLD: usize = 32;
     if candidates.len() < PARALLEL_THRESHOLD {
         for rel in candidates {
             validate_source(root, rel)?;
             selected.push(rel.clone());
+            if limit.is_some_and(|max| selected.len() > max) {
+                return Err(MAX_SOURCE_FILES_ERROR.into());
+            }
         }
         return Ok(());
     }
@@ -271,6 +287,9 @@ fn validate_chunked(
     for (rel, result) in candidates.iter().zip(results) {
         result?;
         selected.push(rel.clone());
+        if limit.is_some_and(|max| selected.len() > max) {
+            return Err(MAX_SOURCE_FILES_ERROR.into());
+        }
     }
     Ok(())
 }
@@ -599,5 +618,74 @@ mod tests {
                 "first-walked entry's error must be reported: {message}"
             );
         }
+    }
+
+    fn bound_fixture(dir: &Path) {
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..40 {
+            if i == 35 {
+                // A directory named like a source file fails validate_source
+                // ("is not a regular file") on every platform — no symlink
+                // needed, so the bound-ordering tests are portable.
+                fs::create_dir(src.join("f35.ts")).unwrap();
+                fs::write(src.join("f35.ts").join("inner.txt"), "x").unwrap();
+            } else {
+                fs::write(src.join(format!("f{i:02}.ts")), "// x").unwrap();
+            }
+        }
+    }
+
+    /// Discovery-bound contract: the reference loop checks the one-million
+    /// bound after every push, so a crossing at entry k outranks validation
+    /// failures at later entries, while an earlier entry's failure still
+    /// wins. Pre-fix, chunk validation only checked the bound between
+    /// 4096-entry chunks and could report a later entry's validation error
+    /// instead of the bound.
+    #[test]
+    fn validate_chunked_sequential_enforces_bound_per_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        bound_fixture(dir.path());
+        let root = dir.path().canonicalize().unwrap();
+        let rel = |name: &str| format!("src/{name}");
+
+        let candidates = vec![rel("f00.ts"), rel("f01.ts"), rel("f02.ts")];
+        let mut selected = Vec::new();
+        let err = super::validate_chunked(&root, &candidates, &mut selected, Some(2))
+            .expect_err("bound must fire");
+        assert_eq!(err, MAX_SOURCE_FILES_ERROR);
+        assert_eq!(selected.len(), 3, "bound fires at the crossing push");
+
+        // A validation failure before the crossing entry outranks the bound.
+        let candidates = vec![rel("f00.ts"), rel("f35.ts"), rel("f01.ts")];
+        let mut selected = Vec::new();
+        let err = super::validate_chunked(&root, &candidates, &mut selected, Some(5))
+            .expect_err("directory-as-file must fail validation");
+        assert!(err.contains("is not a regular file"), "{err}");
+        assert_eq!(selected.len(), 1);
+    }
+
+    #[test]
+    fn validate_chunked_parallel_reports_bound_at_crossing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        bound_fixture(dir.path());
+        let root = dir.path().canonicalize().unwrap();
+        let candidates: Vec<String> = (0..40).map(|i| format!("src/f{i:02}.ts")).collect();
+
+        // Limit 32: the f32 push crosses; f35 (a directory) fails validation
+        // but must NOT preempt the bound — the reference order returns it at
+        // the crossing push.
+        let mut selected = Vec::new();
+        let err = super::validate_chunked(&root, &candidates, &mut selected, Some(32))
+            .expect_err("bound must fire at the crossing entry");
+        assert_eq!(err, MAX_SOURCE_FILES_ERROR);
+        assert_eq!(selected.len(), 33);
+
+        // Limit 40: no crossing is possible, so f35's failure surfaces.
+        let mut selected = Vec::new();
+        let err = super::validate_chunked(&root, &candidates, &mut selected, Some(40))
+            .expect_err("validation failure must surface when the bound is not crossed");
+        assert!(err.contains("is not a regular file"), "{err}");
+        assert_eq!(selected.len(), 35);
     }
 }
