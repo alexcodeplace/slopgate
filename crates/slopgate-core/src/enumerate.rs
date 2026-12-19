@@ -875,4 +875,41 @@ mod tests {
             .expect_err("the 101st applicable file must cross the bound");
         assert_eq!(err, MAX_SOURCE_FILES_ERROR);
     }
+
+    /// Exempt-side companion to the walk pins above: the `validate_chunked`
+    /// doc states "Walk mode passes Some(MAX_SOURCE_FILES); staged mode has
+    /// no bound in the reference and passes None" — so the cfg(test) bound
+    /// (100 applicable files) must NOT apply to staged discovery. 101 staged
+    /// applicable files (>= PARALLEL_THRESHOLD, so the parallel branch runs
+    /// with limit None) must discover clean, and the SAME tree in Walk mode
+    /// must still cross the bound: the contrast proves the exemption is
+    /// mode-specific rather than a tree that happens to fit under the
+    /// limit. A `Some(MAX_SOURCE_FILES)` flip at the staged call site would
+    /// hard-error limit-adjacent staged trees (production bound: 1 000 000
+    /// files) with no test noticing.
+    #[test]
+    fn staged_mode_ignores_the_source_file_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let ctx = fixture_ctx(dir.path());
+        for i in 0..101 {
+            fs::write(src.join(format!("f{i:03}.ts")), "// x").unwrap();
+        }
+        git(dir.path(), &["init"]);
+        git(dir.path(), &["add", "src"]);
+
+        let mut got = super::list_source_files(&ctx, EnumerateMode::Staged)
+            .expect("staged mode has no bound: 101 applicable files must discover clean");
+        got.sort();
+        assert_eq!(got.len(), 101);
+        assert!(got.iter().any(|f| f == "src/f100.ts"));
+
+        // Same tree, Walk mode: the bound still fires. All fixtures are
+        // valid regular files, so the crossing error is deterministic in
+        // any readdir order (same argument as the walk pin above).
+        let err = super::list_source_files(&ctx, EnumerateMode::Walk)
+            .expect_err("walk mode must still enforce the bound on the same tree");
+        assert_eq!(err, MAX_SOURCE_FILES_ERROR);
+    }
 }
