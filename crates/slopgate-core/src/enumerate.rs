@@ -272,7 +272,9 @@ fn validate_source(root: &Path, rel: &str) -> Result<(), String> {
 /// this crate's tests must stay below `MAX_SOURCE_FILES` applicable
 /// files; the R5 flush-restructure fixture below deliberately
 /// EXCEEDS the bound (104 applicable files vs 100) — that is the
-/// interaction under test, not an oversight.
+/// interaction under test, not an oversight. The exact-boundary
+/// walk test likewise sits at exactly 100 (must succeed) and then
+/// 101 (must fail) deliberately.
 #[cfg(not(test))]
 const MAX_SOURCE_FILES: usize = 1_000_000;
 #[cfg(not(test))]
@@ -809,5 +811,68 @@ mod tests {
             .expect_err("validation failure must surface when the bound is not crossed");
         assert!(err.contains("is not a regular file"), "{err}");
         assert_eq!(selected.len(), 35);
+    }
+
+    /// Boundary companion to the crossing-side pins above: both
+    /// `validate_chunked` branches check with a strict `>` AFTER each push,
+    /// so a selection landing EXACTLY on the bound is legal and must return
+    /// Ok with the full selection — a `>=` flip would hard-error
+    /// limit-adjacent trees. Sequential branch: 2 candidates, limit 2 (the
+    /// mirror of the 3-candidates/limit-2 crossing pin). Parallel branch
+    /// (≥32 candidates): bound_fixture's 39 valid files (f35 is the
+    /// directory) with limit 39 — no crossing is possible.
+    #[test]
+    fn validate_chunked_allows_exact_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        bound_fixture(dir.path());
+        let root = dir.path().canonicalize().unwrap();
+        let rel = |name: &str| format!("src/{name}");
+
+        let candidates = vec![rel("f00.ts"), rel("f01.ts")];
+        let mut selected = Vec::new();
+        super::validate_chunked(&root, &candidates, &mut selected, Some(2))
+            .expect("a selection at exactly the bound is legal");
+        assert_eq!(selected.len(), 2);
+
+        let mut candidates: Vec<String> = Vec::new();
+        for i in 0..40 {
+            if i == 35 {
+                continue;
+            }
+            candidates.push(format!("src/f{i:02}.ts"));
+        }
+        assert_eq!(candidates.len(), 39);
+        let mut selected = Vec::new();
+        super::validate_chunked(&root, &candidates, &mut selected, Some(39))
+            .expect("a parallel selection at exactly the bound is legal");
+        assert_eq!(selected.len(), 39);
+    }
+
+    /// Walk-mode boundary contract at the cfg(test) bound
+    /// (MAX_SOURCE_FILES = 100, WALK_CHUNK = 8): exactly 100 applicable
+    /// files must discover clean (every bound site — the per-push checks
+    /// inside `validate_chunked` and the outer flush/tail re-checks — is a
+    /// strict `>`), and the 101st file must produce the fixed bound error.
+    /// All fixture files are valid regular files, so the crossing case has
+    /// no competing validation diagnostic and the error is deterministic
+    /// in any readdir order.
+    #[test]
+    fn walk_selection_at_exact_bound_is_clean_and_crossing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let ctx = fixture_ctx(dir.path());
+        for i in 0..100 {
+            fs::write(src.join(format!("f{i:03}.ts")), "// x").unwrap();
+        }
+        let files = super::list_source_files(&ctx, EnumerateMode::Walk)
+            .expect("discovery at exactly the bound must succeed");
+        assert_eq!(files.len(), 100);
+        assert!(files.iter().any(|f| f == "src/f099.ts"));
+
+        fs::write(src.join("f100.ts"), "// x").unwrap();
+        let err = super::list_source_files(&ctx, EnumerateMode::Walk)
+            .expect_err("the 101st applicable file must cross the bound");
+        assert_eq!(err, MAX_SOURCE_FILES_ERROR);
     }
 }
