@@ -1777,6 +1777,40 @@ staged = ["critical"]
         // Machine width 1 short-circuits before any stat.
         assert_eq!(phase_one_wave_workers(root, &["gone.ts"], 1), 1);
     }
+
+    #[test]
+    fn phase_one_wave_workers_binds_on_large_existing_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().to_str().expect("utf-8 tempdir path");
+        // The binding case for the stat path. The pure-function pin cannot
+        // observe a broken stat -> clamp -> min wiring, and the cap is
+        // scheduling-only (SG-PERF-001: identical output at any worker
+        // count), so no output-semantics test can catch a regression that
+        // silently restores machine-width wave retention. Real 1 MiB files
+        // pin the end-to-end path: the 4 MiB budget over the 1 MiB worst
+        // file binds the wave to 4 workers, below the width-16 ceiling.
+        let per_file = 1024 * 1024;
+        let content = vec![b'x'; per_file];
+        let names: Vec<String> = (0..4).map(|i| format!("big_{i}.ts")).collect();
+        for name in &names {
+            fs::write(dir.path().join(name), &content).unwrap();
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            phase_one_wave_workers(root, &refs, 16),
+            PHASE_ONE_MEMORY_BUDGET / per_file
+        );
+        // Zero-size siblings are inert: the worst (not the mean) size drives
+        // the cap, so an empty file never lifts the ceiling.
+        fs::write(dir.path().join("empty.ts"), b"").unwrap();
+        let with_empty: Vec<&str> = std::iter::once("empty.ts")
+            .chain(refs.iter().copied())
+            .collect();
+        assert_eq!(
+            phase_one_wave_workers(root, &with_empty, 16),
+            PHASE_ONE_MEMORY_BUDGET / per_file
+        );
+    }
 }
 
 #[cfg(test)]
