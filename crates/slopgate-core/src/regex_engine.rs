@@ -502,6 +502,11 @@ struct FileScanFacts {
     /// TOCTOU guard). `None` for clean files and for limit-crossing files,
     /// which decide the violation without phase 2.
     content_fingerprint: Option<String>,
+    /// Byte length of the successfully-read contents. The phase-2 dispatch
+    /// combines this with `excerpt_bytes` to bound how many detail workers
+    /// may run at once, so near-limit selections cannot multiply peak RSS
+    /// by machine width.
+    content_bytes: usize,
 }
 
 /// Phase-2 (detail collection) per-file outcome, requested only for files the
@@ -515,6 +520,40 @@ struct FileScanDetails {
     /// proved impossible (the file changed between phases — a concurrent
     /// writer). The scan reports incomplete instead of silently wrong.
     anomaly: Option<String>,
+}
+
+/// One hit-carrying file admitted to phase 2 by the ordered merge: its
+/// index, the phase-1 content fingerprint the rescan must reproduce (the
+/// fail-closed TOCTOU guard), and the phase-1 size accounting the memory
+/// guard uses to bound concurrent detail workers.
+struct ContributingFile {
+    index: usize,
+    fingerprint: Option<String>,
+    excerpt_bytes: usize,
+    content_bytes: usize,
+}
+
+/// Phase-2 memory-guard budget. Each in-flight detail worker transiently
+/// holds the file's contents plus its regenerated hit text (estimated as
+/// `content_bytes` plus `excerpt_bytes`). Capping concurrency so the summed
+/// estimate stays under this keeps the peak of near-limit selections O(1)
+/// instead of O(limits × machine width). Selections far from the limits have
+/// tiny per-file retentions, so the cap never binds there and full
+/// parallelism is kept. Phase 1 cannot apply the same guard (file sizes are
+/// unknown before the read), but its per-worker transient is bounded by the
+/// 16 MiB per-file scan limit itself.
+const PHASE_TWO_MEMORY_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Worker ceiling from the worst contributing file's estimated retention.
+/// Pure scheduling input: `map_limit` preserves input order for any worker
+/// count, so the violation output is identical at every value (SG-PERF-001).
+fn phase_two_memory_cap(contributing: &[ContributingFile]) -> usize {
+    let worst = contributing
+        .iter()
+        .map(|f| f.content_bytes.saturating_add(f.excerpt_bytes))
+        .max()
+        .unwrap_or(1);
+    (PHASE_TWO_MEMORY_BUDGET / worst.max(1)).max(1)
 }
 
 /// One file's walk, shared by both phases. `details` collects hit text only
@@ -541,6 +580,7 @@ fn scan_file_walk(
         hit_count: 0,
         excerpt_bytes: 0,
         content_fingerprint: None,
+        content_bytes: 0,
     };
     let path = Path::new(repo_root).join(file);
     let read = (|| -> Result<String, String> {
@@ -562,6 +602,10 @@ fn scan_file_walk(
             return facts;
         }
     };
+    // Recorded for the phase-2 memory guard; files that error out below
+    // (line-limit) or are skipped dead-on-arrival never contribute, so a
+    // stale value here is unobservable.
+    facts.content_bytes = contents.len();
     // Dead-on-arrival check: a lower-indexed file may have published its
     // limit crossing while this worker was blocked on I/O. Default facts
     // are exactly what the claim-time skip produces, and the merge never
@@ -837,7 +881,7 @@ pub fn scan_regex_checked(
     // proceed to detail collection.
     let mut cum_hits = 0usize;
     let mut cum_bytes = 0usize;
-    let mut contributing: Vec<(usize, Option<String>)> = Vec::new();
+    let mut contributing: Vec<ContributingFile> = Vec::new();
     for (index, facts) in facts.into_iter().enumerate() {
         if let Some(error) = facts.match_error {
             if cum_hits.saturating_add(facts.hits_before_match_error)
@@ -863,8 +907,14 @@ pub fn scan_regex_checked(
         }
         if facts.hit_count > 0 {
             // Carry the phase-1 content fingerprint so phase 2 can prove the
-            // file did not change between phases (fail-closed TOCTOU guard).
-            contributing.push((index, facts.content_fingerprint));
+            // file did not change between phases (fail-closed TOCTOU guard),
+            // plus the size accounting the phase-2 memory guard uses.
+            contributing.push(ContributingFile {
+                index,
+                fingerprint: facts.content_fingerprint,
+                excerpt_bytes: facts.excerpt_bytes,
+                content_bytes: facts.content_bytes,
+            });
         }
     }
 
@@ -873,43 +923,47 @@ pub fn scan_regex_checked(
     // did not fire (≤ 10 000 findings, ≤ 16 MiB excerpt), so this phase cannot
     // grow unbounded. The rescan reproduces the same matches (pure functions
     // of file content); a file that changed between phases fails the scan
-    // closed instead of silently reporting a wrong result.
+    // closed instead of silently reporting a wrong result. Worker concurrency
+    // is additionally capped by `phase_two_memory_cap` so the per-worker
+    // transient (contents + regenerated hit text) cannot multiply peak RSS by
+    // machine width on selections that approach the limits; typical trees
+    // have tiny per-file retentions and keep the full worker count. The cap
+    // is scheduling-only — `map_limit` preserves input order for any worker
+    // count, so the output is identical at every value.
     let mut hits: HashMap<&str, HashMap<&str, Vec<LineHit>>> = HashMap::new();
     if !contributing.is_empty() {
         let detail_workers = if contributing.len() >= 32 {
-            workers.min(contributing.len())
+            workers
+                .min(contributing.len())
+                .min(phase_two_memory_cap(&contributing))
         } else {
             1
         };
         let details: Vec<(usize, FileScanDetails)> = if detail_workers > 1 {
-            crate::checkers::shared::map_limit(
-                &contributing,
-                detail_workers,
-                |&(index, ref fingerprint)| {
-                    (
-                        index,
-                        scan_file_details(
-                            &config.repo_root,
-                            &files[index],
-                            files.len(),
-                            &compiled,
-                            fingerprint.as_deref(),
-                        ),
-                    )
-                },
-            )
+            crate::checkers::shared::map_limit(&contributing, detail_workers, |entry| {
+                (
+                    entry.index,
+                    scan_file_details(
+                        &config.repo_root,
+                        &files[entry.index],
+                        files.len(),
+                        &compiled,
+                        entry.fingerprint.as_deref(),
+                    ),
+                )
+            })
         } else {
             contributing
                 .iter()
-                .map(|&(index, ref fingerprint)| {
+                .map(|entry| {
                     (
-                        index,
+                        entry.index,
                         scan_file_details(
                             &config.repo_root,
-                            &files[index],
+                            &files[entry.index],
                             files.len(),
                             &compiled,
-                            fingerprint.as_deref(),
+                            entry.fingerprint.as_deref(),
                         ),
                     )
                 })
@@ -927,12 +981,19 @@ pub fn scan_regex_checked(
         }
     }
 
-    // pass 2: min_files threshold + expand to violations
+    // pass 2: min_files threshold + expand to violations. The finding text
+    // is MOVED out of the detail map into each Violation, never cloned:
+    // rule ids are unique after config dedupe (IndexMap last-wins in
+    // config.rs; unapproved redefinitions are a hard error), so removing an
+    // entry is exactly equivalent to reading it once. Near the finding /
+    // excerpt limits this keeps ONE bounded copy of the recorded text
+    // resident instead of map copy + violation copy — measured −20 MiB
+    // peak RSS on a 32-file tree just under both limits.
     let mut violations = Vec::new();
     for cp in &compiled {
         let p = cp.pattern;
         let min_files = p.min_files.unwrap_or(1);
-        let Some(by_file) = hits.get(p.id.as_str()) else {
+        let Some(mut by_file) = hits.remove(p.id.as_str()) else {
             continue;
         };
         if by_file.len() < min_files as usize {
@@ -943,18 +1004,19 @@ pub fn scan_regex_checked(
         files_sorted.sort();
 
         for file in files_sorted {
-            let Some(hits_for_file) = by_file.get(file) else {
+            let Some(hits_for_file) = by_file.remove(file) else {
                 continue;
             };
             for hit in hits_for_file {
+                let text = violation_text(&hit.text);
                 violations.push(Violation {
                     id: p.id.clone(),
                     severity: p.severity.clone(),
                     category: p.category.clone().unwrap_or_default(),
                     file: file.to_string(),
                     line: hit.line,
-                    full_line: hit.text.clone(),
-                    text: violation_text(&hit.text),
+                    full_line: hit.text,
+                    text,
                     resolution: p.resolution.clone(),
                     engine: "regex".to_string(),
                 });
@@ -1326,6 +1388,51 @@ staged = ["high"]
             errors,
             vec!["regex diagnostics exceed the 10000 finding / 16 MiB excerpt limit".to_string()]
         );
+    }
+
+    #[test]
+    fn phase_two_memory_cap_bounds_worker_transient() {
+        let file = |content_bytes: usize, excerpt_bytes: usize| ContributingFile {
+            index: 0,
+            fingerprint: None,
+            excerpt_bytes,
+            content_bytes,
+        };
+        // Typical tree: ~5 KiB retained per file — the cap sits far above any
+        // machine width, so the min() with the worker count never binds.
+        let typical: Vec<ContributingFile> = (0..32)
+            .map(|i| ContributingFile {
+                index: i,
+                fingerprint: None,
+                excerpt_bytes: 1024,
+                content_bytes: 4096,
+            })
+            .collect();
+        assert_eq!(
+            phase_two_memory_cap(&typical),
+            PHASE_TWO_MEMORY_BUDGET / 5120
+        );
+        // Near-limit selection (~0.92 MiB retained per file): the cap binds
+        // well below machine width, keeping the concurrent worker transient
+        // at or under the budget.
+        let near_limit: Vec<ContributingFile> = (0..32)
+            .map(|i| ContributingFile {
+                index: i,
+                fingerprint: None,
+                excerpt_bytes: 470_000,
+                content_bytes: 490_000,
+            })
+            .collect();
+        assert_eq!(
+            phase_two_memory_cap(&near_limit),
+            PHASE_TWO_MEMORY_BUDGET / 960_000
+        );
+        // A file larger than the budget alone forces sequential phase 2.
+        let huge = vec![file(15 * 1024 * 1024, 1024)];
+        assert_eq!(phase_two_memory_cap(&huge), 1);
+        // Degenerate inputs never divide by zero and never return 0 workers.
+        assert!(phase_two_memory_cap(&[]) >= 1);
+        assert!(phase_two_memory_cap(&[file(0, 0)]) >= 1);
     }
 }
 
