@@ -628,11 +628,12 @@ std::thread_local! {
 
 /// Identity in production; in test builds it records the limit the phase-1
 /// wave is dispatched with. Wrapping the argument AT THE CALL SITE is the
-/// point: an edit that passes `workers` instead of `wave_workers` records
-/// the wrong value, and dropping the wrapper leaves the sentinel — so both
-/// regressions fail the dispatch-consumption pin instead of silently
-/// restoring machine-width wave retention (SG-PERF-001 keeps that invisible
-/// to output-identity tests).
+/// point: on any host wide enough to dispatch a wave, an edit that passes
+/// `workers` instead of `wave_workers` records the wrong value, and
+/// dropping the wrapper leaves the sentinel — so both regressions fail the
+/// dispatch-consumption pin instead of silently restoring machine-width
+/// wave retention (SG-PERF-001 keeps that invisible to output-identity
+/// tests).
 fn wave_dispatch_limit(n: usize) -> usize {
     #[cfg(test)]
     PHASE_ONE_DISPATCHED_WORKERS.with(|cell| cell.store(n, Ordering::Relaxed));
@@ -1840,14 +1841,16 @@ staged = ["critical"]
 
     /// End-to-end counterpart to the pure/stat pins above: nothing else
     /// observes what `scan_regex_checked` actually hands the ordered pool.
-    /// The wave slice's 1 MiB worst file caps dispatch at
-    /// `PHASE_ONE_MEMORY_BUDGET / 1 MiB` = 4 workers, below this host's
-    /// machine width, so the recorded dispatch pins the cap AND its
-    /// consumption: a `workers` substitution records the width, a dropped
-    /// wrapper leaves the sentinel, and both fail the equality assert. The
-    /// expected value is recomputed through the same pinned function, so
-    /// single-processor hosts (serial branch, sentinel expected) stay green
-    /// instead of vacuously passing.
+    /// The wave slice's 4 MiB worst file caps dispatch at
+    /// `PHASE_ONE_MEMORY_BUDGET / 4 MiB` = 1 worker — below the machine
+    /// width of every host that dispatches a wave at all (width ≥ 2), so
+    /// the recorded dispatch pins the cap AND its consumption: a `workers`
+    /// substitution records the width (≥ 2 ≠ 1), a dropped wrapper leaves
+    /// the sentinel, and both fail the equality assert on every
+    /// dispatching host. The expected value is recomputed through the same
+    /// pinned function, so single-processor hosts (serial branch, sentinel
+    /// expected) stay green — and that MAX==MAX pass is not vacuous: it
+    /// pins that the serial branch records no dispatch.
     #[test]
     fn phase_one_dispatch_consumes_the_capped_wave_width() {
         let dir = TempDir::new().expect("tempdir");
@@ -1857,7 +1860,7 @@ staged = ["critical"]
         // wave's worst size (not the probe's) drives the cap. "x\n" lines
         // stay under the 1 MiB per-line bound and match nothing, so no
         // local limit is crossed and the wave always dispatches.
-        let per_file = 1024 * 1024;
+        let per_file = 4 * 1024 * 1024;
         let big: Vec<u8> = b"x\n".iter().copied().cycle().take(per_file).collect();
         fs::write(root.join("src/big.ts"), &big).expect("write big");
         let mut names: Vec<String> = (0..31).map(|i| format!("src/f_{i}.ts")).collect();
