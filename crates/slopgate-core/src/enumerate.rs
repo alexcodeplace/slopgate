@@ -81,21 +81,46 @@ pub fn staged_identity(repo_root: &Path) -> Result<String, String> {
     Ok(identity.to_string())
 }
 
-/// Conservative v1 snapshot policy. Checking an internally inconsistent
-/// worktree is not evidence about the index. Never stash or rewrite user files.
-pub fn require_consistent_staged_tree(repo_root: &Path) -> Result<(), String> {
-    let dirty = git_paths(repo_root, &["diff", "--name-only", "-z", "--no-ext-diff"])?;
-    if !dirty.is_empty() {
-        return Err(format!("staged snapshot is inconsistent: {} tracked path(s) have unstaged changes; stage or separately commit them before checking", dirty.len()));
+/// A staged scan reads working-tree files, so it is evidence about the proposed
+/// commit only where the two hold the same content. Paths outside the commit are
+/// not a reason to refuse it. Never stash or rewrite user files.
+pub fn require_staged_paths_match_worktree(repo_root: &Path) -> Result<(), String> {
+    let changed = unstaged_paths(repo_root)?;
+    if changed.is_empty() {
+        return Ok(());
     }
+    let proposed: HashSet<String> = git_paths(
+        repo_root,
+        &["diff", "--cached", "--name-only", "-z", "--no-ext-diff"],
+    )?
+    .into_iter()
+    .collect();
+    let differing: Vec<&String> = changed
+        .iter()
+        .filter(|path| proposed.contains(*path))
+        .collect();
+    match differing.first() {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "staged snapshot is inconsistent: {} path(s) in this commit differ from the working tree, including {first:?}; stage their current content or restore the staged content before checking",
+            differing.len()
+        )),
+    }
+}
+
+/// Count tracked changes and untracked files that a whole-project check reads
+/// although the proposed commit does not contain them. Meaningful only after
+/// `require_staged_paths_match_worktree` has accepted the commit.
+pub fn count_paths_outside_commit(repo_root: &Path) -> Result<usize, String> {
     let untracked = git_paths(
         repo_root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?;
-    if !untracked.is_empty() {
-        return Err(format!("staged snapshot contains {} untracked analysis input(s); stage them or explicitly exclude generated files", untracked.len()));
-    }
-    Ok(())
+    Ok(unstaged_paths(repo_root)?.len() + untracked.len())
+}
+
+fn unstaged_paths(repo_root: &Path) -> Result<Vec<String>, String> {
+    git_paths(repo_root, &["diff", "--name-only", "-z", "--no-ext-diff"])
 }
 
 pub fn list_source_files(
@@ -467,6 +492,27 @@ mod tests {
         fs::remove_file(dir.path().join("src/staged-then-gone.tsx")).unwrap();
 
         assert!(super::list_source_files(&ctx, EnumerateMode::Staged).is_err());
+    }
+
+    #[test]
+    fn only_paths_in_the_commit_must_match_the_working_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(dir.path());
+        git_init_commit(dir.path(), &["src/a/foo.ts", "src/b.tsx"]);
+        fs::write(dir.path().join("src/a/foo.ts"), "// staged").unwrap();
+        git(dir.path(), &["add", "src/a/foo.ts"]);
+        fs::write(dir.path().join("src/b.tsx"), "// unstaged").unwrap();
+
+        assert_eq!(require_staged_paths_match_worktree(dir.path()), Ok(()));
+        // b.tsx is modified; foo.test.ts, hidden.ts and out.ts were never added.
+        assert_eq!(count_paths_outside_commit(dir.path()), Ok(4));
+
+        fs::write(dir.path().join("src/a/foo.ts"), "// edited again").unwrap();
+        let error = require_staged_paths_match_worktree(dir.path()).unwrap_err();
+        assert!(error.contains("1 path(s)") && error.contains("src/a/foo.ts"));
+
+        fs::remove_file(dir.path().join("src/a/foo.ts")).unwrap();
+        assert!(require_staged_paths_match_worktree(dir.path()).is_err());
     }
 
     #[test]

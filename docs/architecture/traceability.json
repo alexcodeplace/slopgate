@@ -88,7 +88,9 @@
         "crates/slopgate-core/src/gate.rs"
       ],
       "tests": [
-        "tests/acceptance/test_universal.py#test_partial_staging_untracked_and_removed_worktree_paths_are_rejected",
+        "tests/acceptance/test_universal.py#test_commit_paths_that_differ_from_the_working_tree_are_rejected",
+        "tests/acceptance/test_universal.py#test_paths_outside_the_commit_neither_block_nor_report",
+        "tests/acceptance/test_universal.py#test_project_checks_disclose_paths_outside_the_commit",
         "tests/acceptance/test_universal.py#test_config_only_and_deletion_only_commits_still_run_project_checks",
         "tests/acceptance/test_universal.py#test_linked_worktree_uses_its_own_root",
         "tests/acceptance/test_universal.py#test_absolute_editor_path_and_ordinary_relative_path_enforce_same_rule"
