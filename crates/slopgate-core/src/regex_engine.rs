@@ -19,11 +19,11 @@ enum Matcher {
         regex: regex::Regex,
         body: String,
         casei: bool,
-        necessary: OnceLock<Vec<NecessaryLiteral>>,
+        necessary: OnceLock<Vec<NecessaryClause>>,
     },
     Compatibility {
         regex: Regex,
-        necessary: Vec<NecessaryLiteral>,
+        necessary: Vec<NecessaryClause>,
     },
 }
 
@@ -37,11 +37,10 @@ enum NecessaryLiteral {
 }
 
 impl NecessaryLiteral {
-    fn new(value: String, casei: bool) -> Option<Self> {
-        if !casei {
-            return Some(Self::Exact(value));
-        }
-        regex::RegexBuilder::new(&regex::escape(&value))
+    /// One engine covers every folded alternative of a clause.
+    fn folded(values: &[String]) -> Option<Self> {
+        let escaped: Vec<String> = values.iter().map(|value| regex::escape(value)).collect();
+        regex::RegexBuilder::new(&escaped.join("|"))
             .case_insensitive(true)
             .build()
             .ok()
@@ -54,6 +53,56 @@ impl NecessaryLiteral {
             Self::Folded(regex) => regex.is_match(text),
         }
     }
+}
+
+/// Alternative literals and whether each one is matched case-insensitively.
+type LiteralClause = Vec<(String, bool)>;
+
+/// Every successful match contains at least one of these literals. A plain
+/// mandatory literal is a clause with a single alternative.
+#[derive(Debug)]
+struct NecessaryClause(Vec<NecessaryLiteral>);
+
+impl NecessaryClause {
+    /// `None` when any alternative cannot be represented: a clause missing one
+    /// of its alternatives would reject text that the expression accepts.
+    fn new(clause: LiteralClause) -> Option<Self> {
+        let (folded, exact): (Vec<_>, Vec<_>) = clause.into_iter().partition(|(_, casei)| *casei);
+        let mut literals: Vec<NecessaryLiteral> = exact
+            .into_iter()
+            .map(|(value, _)| NecessaryLiteral::Exact(value))
+            .collect();
+        if !folded.is_empty() {
+            let values: Vec<String> = folded.into_iter().map(|(value, _)| value).collect();
+            literals.push(NecessaryLiteral::folded(&values)?);
+        }
+        Some(Self(literals))
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        self.0.iter().any(|literal| literal.is_match(text))
+    }
+}
+
+/// Alternations wider than this carry no proof; searching for every branch
+/// would cost more than the expression itself.
+const MAX_CLAUSE_ALTERNATIVES: usize = 32;
+
+/// Length of a clause's least selective alternative.
+fn shortest_alternative(clause: &LiteralClause) -> usize {
+    clause
+        .iter()
+        .map(|(value, _)| value.len())
+        .min()
+        .unwrap_or(0)
+}
+
+/// Most selective clauses first; the remaining keys only fix the order.
+fn compare_clauses(a: &LiteralClause, b: &LiteralClause) -> std::cmp::Ordering {
+    shortest_alternative(b)
+        .cmp(&shortest_alternative(a))
+        .then_with(|| a.len().cmp(&b.len()))
+        .then_with(|| a.cmp(b))
 }
 
 fn normalized_pattern(pattern: &str, flags: &str) -> Result<String, String> {
@@ -70,11 +119,13 @@ fn normalized_pattern(pattern: &str, flags: &str) -> Result<String, String> {
     Ok(body)
 }
 
-/// Every returned literal must occur in every successful match. Optional and
-/// alternative branches contribute no proof. Advanced control-flow constructs
-/// disable the optimization for the whole expression. This is a necessary test,
-/// not a replacement for the configured expression.
-fn mandatory_literals(expr: &fancy_regex::Expr) -> Option<Vec<(String, bool)>> {
+/// Every returned clause must hold for every successful match. Optional
+/// branches contribute no proof. An alternation contributes one clause, the
+/// union of its branches' most selective clauses, and only when every branch
+/// has one. Advanced control-flow constructs disable the optimization for the
+/// whole expression. This is a necessary test, not a replacement for the
+/// configured expression.
+fn mandatory_clauses(expr: &fancy_regex::Expr) -> Option<Vec<LiteralClause>> {
     use fancy_regex::Expr;
     match expr {
         Expr::Empty
@@ -82,25 +133,37 @@ fn mandatory_literals(expr: &fancy_regex::Expr) -> Option<Vec<(String, bool)>> {
         | Expr::Assertion(_)
         | Expr::Delegate { .. }
         | Expr::GeneralNewline { .. } => Some(vec![]),
-        Expr::Literal { val, casei } => Some(vec![(val.clone(), *casei)]),
-        Expr::Group(child) => mandatory_literals(child),
-        Expr::AtomicGroup(child) => mandatory_literals(child),
+        Expr::Literal { val, casei } => Some(vec![vec![(val.clone(), *casei)]]),
+        Expr::Group(child) => mandatory_clauses(child),
+        Expr::AtomicGroup(child) => mandatory_clauses(child),
         Expr::Repeat { child, lo, .. } => {
-            let literals = mandatory_literals(child)?;
-            Some(if *lo > 0 { literals } else { vec![] })
+            let clauses = mandatory_clauses(child)?;
+            Some(if *lo > 0 { clauses } else { vec![] })
         }
         Expr::LookAround(child, _) => {
-            mandatory_literals(child)?;
+            mandatory_clauses(child)?;
             Some(vec![])
         }
         Expr::Alt(children) => {
+            let mut union = Vec::new();
+            let mut every_branch_proven = true;
             for child in children {
-                mandatory_literals(child)?;
+                let best = mandatory_clauses(child)?
+                    .into_iter()
+                    .filter(|clause| shortest_alternative(clause) >= 2)
+                    .min_by(compare_clauses);
+                match best {
+                    Some(clause) => union.extend(clause),
+                    None => every_branch_proven = false,
+                }
             }
-            Some(vec![])
+            union.sort();
+            union.dedup();
+            let proven = every_branch_proven && union.len() <= MAX_CLAUSE_ALTERNATIVES;
+            Some(if proven { vec![union] } else { vec![] })
         }
         Expr::Concat(children) => {
-            let mut literals = Vec::new();
+            let mut clauses = Vec::new();
             let mut consecutive: Option<(String, bool)> = None;
             for child in children {
                 if let Expr::Literal { val, casei } = child {
@@ -111,20 +174,20 @@ fn mandatory_literals(expr: &fancy_regex::Expr) -> Option<Vec<(String, bool)>> {
                         }
                     }
                     if let Some(previous) = consecutive.take() {
-                        literals.push(previous);
+                        clauses.push(vec![previous]);
                     }
                     consecutive = Some((val.clone(), *casei));
                 } else {
                     if let Some(previous) = consecutive.take() {
-                        literals.push(previous);
+                        clauses.push(vec![previous]);
                     }
-                    literals.extend(mandatory_literals(child)?);
+                    clauses.extend(mandatory_clauses(child)?);
                 }
             }
             if let Some(previous) = consecutive {
-                literals.push(previous);
+                clauses.push(vec![previous]);
             }
-            Some(literals)
+            Some(clauses)
         }
         // Backreferences, subroutines, conditionals and backtracking control
         // verbs are valid compatibility expressions, but have no proof here.
@@ -132,23 +195,23 @@ fn mandatory_literals(expr: &fancy_regex::Expr) -> Option<Vec<(String, bool)>> {
     }
 }
 
-fn compile_necessary_literals(body: &str, casei: bool) -> Vec<NecessaryLiteral> {
+fn compile_necessary_clauses(body: &str, casei: bool) -> Vec<NecessaryClause> {
     let parse_body = if casei {
         format!("(?i:{body})")
     } else {
         body.to_owned()
     };
-    let mut literals = fancy_regex::Expr::parse_tree(&parse_body)
+    let mut clauses = fancy_regex::Expr::parse_tree(&parse_body)
         .ok()
-        .and_then(|tree| mandatory_literals(&tree.expr))
+        .and_then(|tree| mandatory_clauses(&tree.expr))
         .unwrap_or_default();
-    literals.retain(|(value, _)| value.len() >= 2);
-    literals.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
-    literals.dedup();
-    literals
+    clauses.retain(|clause| shortest_alternative(clause) >= 2);
+    clauses.sort_by(compare_clauses);
+    clauses.dedup();
+    clauses
         .into_iter()
         .take(8)
-        .filter_map(|(value, casei)| NecessaryLiteral::new(value, casei))
+        .filter_map(NecessaryClause::new)
         .collect()
 }
 
@@ -169,7 +232,7 @@ fn compile_matcher(pattern: &str, flags: &str) -> Result<Matcher, String> {
         });
     }
     let regex = compile_line_regex(pattern, flags)?;
-    let necessary = compile_necessary_literals(&body, flags.contains('i'));
+    let necessary = compile_necessary_clauses(&body, flags.contains('i'));
     Ok(Matcher::Compatibility { regex, necessary })
 }
 
@@ -184,10 +247,10 @@ impl Matcher {
                 casei,
                 necessary,
                 ..
-            } => necessary.get_or_init(|| compile_necessary_literals(body, *casei)),
+            } => necessary.get_or_init(|| compile_necessary_clauses(body, *casei)),
             Self::Compatibility { necessary, .. } => necessary,
         };
-        necessary.iter().all(|literal| literal.is_match(contents))
+        necessary.iter().all(|clause| clause.is_match(contents))
     }
 
     fn should_prefilter_file(&self, line_count: usize, file_count: usize) -> bool {
@@ -205,7 +268,7 @@ impl Matcher {
         match self {
             Self::Linear { regex, .. } => Ok(regex.is_match(line)),
             Self::Compatibility { regex, necessary } => {
-                if necessary.iter().any(|literal| !literal.is_match(line)) {
+                if necessary.iter().any(|clause| !clause.is_match(line)) {
                     return Ok(false);
                 }
                 regex
