@@ -36,7 +36,7 @@ fn literal_prefilters_equal_the_original_regex_search() {
                 .case_insensitive(casei)
                 .build()
                 .unwrap();
-            let optimized = NecessaryLiteral::new(value.to_owned(), casei).unwrap();
+            let optimized = NecessaryClause::new(vec![(value.to_owned(), casei)]).unwrap();
             for text in haystacks {
                 assert_eq!(
                     optimized.is_match(text),
@@ -281,4 +281,116 @@ fn linear_prefilters_are_lazy_and_amortized() {
     let compatibility = compile_matcher(r"needle(?=!)", "i").unwrap();
     assert!(compatibility.should_prefilter_file(8, 1));
     assert!(!compatibility.should_prefilter_file(7, 1000));
+}
+
+#[test]
+fn alternation_prefilter_skips_files_without_any_branch() {
+    // Shape of the shipped color rule: no single literal is mandatory, but one
+    // of the branches is. Both engines must get the proof.
+    for (pattern, flags, hits) in [
+        (
+            r"\b(?:rgba?|hsla?)\((?![^)]*var\()",
+            "",
+            &["rgb(1, 2, 3)", "hsla(1, 2%, 3%, 1)"][..],
+        ),
+        (
+            r"\beval\(|\bnew Function\(",
+            "",
+            &["eval(x)", "new Function(x)"][..],
+        ),
+        (r"(?:todo|fixme)(?=!)", "i", &["TODO!", "FixMe!"][..]),
+    ] {
+        let matcher = compile_matcher(pattern, flags).unwrap();
+        assert!(
+            !matcher.may_match_file("padding\nordinary text\n"),
+            "{pattern}"
+        );
+        for hit in hits {
+            assert!(matcher.is_match(hit).unwrap(), "{pattern}: {hit}");
+            assert!(
+                matcher.may_match_file(&format!("padding\n{hit}\n")),
+                "{pattern}: {hit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn alternation_prefilter_never_rejects_a_matching_line() {
+    let expressions = [
+        r"(?:foo|bar)",
+        r"(?:foo|bar|)x",
+        r"(?:foo|b)ar",
+        r"(?:foo|bar)?baz",
+        r"(?:foo|bar){0,2}baz",
+        r"(?:foo|bar)+",
+        r"(?:foo|(?:bar|baz)qux)",
+        r"(?:foo.*bar|baz)",
+        r"(?:foo|[a-z]+)!",
+        r"(?i:foo|bar)|BAZ",
+        r"^(?:foo|bar)$",
+        r"(?:kelvin|ß)",
+        r"foo|bar|\d{2}",
+        r"(?:foo|bar)(?:baz|qux)",
+    ];
+    let words = [
+        "",
+        "foo",
+        "bar",
+        "baz",
+        "qux",
+        "FOO",
+        "Bar",
+        "BAZ",
+        "x",
+        "!",
+        "12",
+        "b",
+        "ar",
+        "KELVIN",
+        "\u{212A}elvin",
+        "ß",
+        "ẞ",
+        " ",
+    ];
+    for expression in expressions {
+        for suffix in ["", r"(?=.*)", r"(?!nope)"] {
+            for flags in ["", "i"] {
+                let pattern = format!("(?:{expression}){suffix}");
+                let matcher = compile_matcher(&pattern, flags).unwrap();
+                let original = compile_line_regex(&pattern, flags).unwrap();
+                for a in words {
+                    for b in words {
+                        for c in words {
+                            let line = format!("{a}{b}{c}");
+                            let expected = match &matcher {
+                                Matcher::Linear { regex, .. } => regex.is_match(&line),
+                                Matcher::Compatibility { .. } => original.is_match(&line).unwrap(),
+                            };
+                            assert_eq!(
+                                matcher.is_match(&line).unwrap(),
+                                expected,
+                                "{pattern} {flags} {line:?}"
+                            );
+                            assert!(
+                                !expected || matcher.may_match_file(&line),
+                                "{pattern} {flags} {line:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overwide_or_partly_unproven_alternations_carry_no_proof() {
+    let wide: Vec<String> = (0..=MAX_CLAUSE_ALTERNATIVES)
+        .map(|index| format!("word{index:03}"))
+        .collect();
+    for pattern in [wide.join("|"), "foo|[a-z]+".into(), "foo|".into()] {
+        let matcher = compile_matcher(&pattern, "").unwrap();
+        assert!(matcher.may_match_file("ordinary text"), "{pattern}");
+    }
 }
