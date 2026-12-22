@@ -111,6 +111,13 @@ fn resolve_local_bin(repo_root: &Path) -> Option<PathBuf> {
     shim.exists().then_some(shim)
 }
 
+/// The npm launcher for ast-grep prints these lines when its install script was
+/// skipped. It then runs the same native binary, so the scan is still complete.
+fn is_launcher_notice(line: &str) -> bool {
+    line.starts_with("[warn] postinstall script did not run;")
+        || line == "Enable postinstall to avoid the per-invocation overhead."
+}
+
 /// Map ast-grep `--json` match array to engine violations (`engine: "ast"`).
 /// Unit-testable without spawning a binary.
 pub fn parse_ast_grep_json(matches: &Value) -> AstGrepParseResult {
@@ -422,6 +429,10 @@ fn run_ast_grep_scan_in(
                     result.inspection.push(line.to_string());
                 } else if line.starts_with("Error:") && line.contains("error(s) found in code") { /* a successful scan with findings */
                 } else if line.starts_with("Help: Scan succeeded") { /* explanatory success diagnostic */
+                } else if is_launcher_notice(line) {
+                    if !result.warnings.iter().any(|warning| warning == line) {
+                        result.warnings.push(line.to_string());
+                    }
                 } else {
                     result.errors.push(format!("AST diagnostic: {line}"));
                 }
@@ -753,6 +764,23 @@ mod tests {
         assert!(got.violations.is_empty());
         assert_eq!(got.errors.len(), 1);
         assert!(got.errors[0].starts_with("AST temporary workspace:"));
+    }
+
+    #[test]
+    fn only_the_known_launcher_notice_is_not_a_scan_failure() {
+        for line in [
+            "[warn] postinstall script did not run; falling back to runtime binary resolution.",
+            "Enable postinstall to avoid the per-invocation overhead.",
+        ] {
+            assert!(is_launcher_notice(line), "{line}");
+        }
+        for line in [
+            "[warn] rule file could not be parsed",
+            "Error: Cannot parse rule",
+            "Enable postinstall",
+        ] {
+            assert!(!is_launcher_notice(line), "{line}");
+        }
     }
 
     #[test]

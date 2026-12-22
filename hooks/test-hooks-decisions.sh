@@ -47,6 +47,19 @@ else echo "FAIL block records a bypass-attempt stats row"; fail=$((fail+1)); fi
 echo "== commit-hook (0=allow/skip; no .slopgate config in sandbox HOME) =="
 chk commit-hook.sh 0 "non-commit Bash fast-skips"        '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}'
 
+# Exit 2 from a PreToolUse hook blocks the call. An engine that could not finish must be
+# reported without blocking, so the hook may only ever return 0 or 1.
+GATED="$SANDBOX/gated"; mkdir -p "$GATED/.slopgate"; : > "$GATED/.slopgate/config.toml"
+env -u GIT_DIR -u GIT_WORK_TREE git -C "$GATED" init -q
+for case in "0 0 clean commit is silent" "1 1 findings are reported" "2 1 unfinished check is reported, not blocked"; do
+  read -r engine_rc want label <<< "$case"
+  printf '#!/bin/sh\necho engine-report >&2\nexit %s\n' "$engine_rc" > "$SANDBOX/engine"; chmod +x "$SANDBOX/engine"
+  out=$(cd "$GATED" && printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}' \
+    | env -u GIT_DIR -u GIT_WORK_TREE SLOPGATE_BIN="$SANDBOX/engine" bash "$HERE/commit-hook.sh" 2>&1); rc=$?
+  if [ "$rc" -eq "$want" ] && [[ "$out" == *engine-report* ]]; then echo "PASS ($rc) $label"; pass=$((pass+1))
+  else echo "FAIL (got $rc want $want) $label: $out"; fail=$((fail+1)); fi
+done
+
 echo "== session-start (0, records model, no crash) =="
 chk session-start.sh 0 "session-start records model"     '{"model":"opus","session_id":"s1","cwd":"'"$PWD"'"}'
 
