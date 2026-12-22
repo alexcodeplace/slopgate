@@ -5,7 +5,8 @@ use crate::checkers::index::{Checker, CheckerRunOpts, CheckerRunResult, CheckerS
 use crate::checkers::shared::{emit_stage_progress, ensure_cache_dir, map_limit};
 use crate::config::ResolvedConfig;
 use crate::enumerate::{
-    list_source_files, require_consistent_staged_tree, staged_identity, EnumerateCtx, EnumerateMode,
+    count_paths_outside_commit, list_source_files, require_staged_paths_match_worktree,
+    staged_identity, EnumerateCtx, EnumerateMode,
 };
 use crate::hash::line_hash;
 use crate::protocol::{run_adapter, AdapterTier, ExternalAdapterConfig};
@@ -217,7 +218,7 @@ pub fn collect_violations(
         return result;
     }
     if mode == Mode::Staged {
-        if let Err(error) = require_consistent_staged_tree(Path::new(&config.repo_root)) {
+        if let Err(error) = require_staged_paths_match_worktree(Path::new(&config.repo_root)) {
             result.errors.push(error);
             return result;
         }
@@ -380,6 +381,15 @@ pub fn collect_violations(
             });
         }
     }
+    if mode == Mode::Staged && work.iter().any(|item| item.scope() != CheckerScope::Files) {
+        match count_paths_outside_commit(Path::new(&config.repo_root)) {
+            Ok(0) => {}
+            Ok(count) => result.notices.push(format!(
+                "checks that are not limited to committed files may also read {count} unstaged or untracked path(s) outside this commit"
+            )),
+            Err(error) => result.errors.push(error),
+        }
+    }
     // A worker may run a batch of configured subprojects. Partition its inner
     // allowance so nested scheduling cannot exceed the global configured cap.
     let workers = (config.checker_concurrency as usize).min(work.len().max(1));
@@ -487,7 +497,7 @@ pub fn collect_violations(
         result.violations.extend(output.violations);
     }
     if mode == Mode::Staged {
-        if let Err(error) = require_consistent_staged_tree(Path::new(&config.repo_root)) {
+        if let Err(error) = require_staged_paths_match_worktree(Path::new(&config.repo_root)) {
             result
                 .errors
                 .push(format!("staged inputs changed during execution: {error}"));

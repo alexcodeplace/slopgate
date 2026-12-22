@@ -177,7 +177,7 @@ class GateAcceptance(unittest.TestCase):
         self.assertEqual(state["checkers"]["example"]["consecutiveFailures"], 0)
         self.assertIn("lastOk", state["checkers"]["example"])
 
-    def test_partial_staging_untracked_and_removed_worktree_paths_are_rejected(self) -> None:
+    def test_commit_paths_that_differ_from_the_working_tree_are_rejected(self) -> None:
         self.add_regex()
         self.git("add", ".")
         self.git("commit", "--quiet", "-m", "fixture")
@@ -186,11 +186,39 @@ class GateAcceptance(unittest.TestCase):
         self.write("src/source.data", "clean but unstaged\n")
         self.gate("--staged", expected=2)
         self.git("add", "src/source.data")
+        self.write("src/removed.data", "new input\n")
+        self.git("add", "src/removed.data")
+        self.gate("--staged", expected=0)
+        (self.root / "src/removed.data").unlink()
+        self.gate("--staged", expected=2)
+
+    def test_paths_outside_the_commit_neither_block_nor_report(self) -> None:
+        self.add_regex()
+        self.write("src/unrelated.data", "clean\n")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "fixture")
+        self.write("src/unrelated.data", "FORBIDDEN_TOKEN\n")
+        self.write("src/untracked.data", "FORBIDDEN_TOKEN\n")
+        self.write("src/source.data", "clean change\n")
+        self.git("add", "src/source.data")
+        self.gate("--staged", expected=0)
+        self.write("src/source.data", "FORBIDDEN_TOKEN\n")
+        self.git("add", "src/source.data")
+        result = self.gate("--staged", expected=1)
+        report = result.stdout + result.stderr
+        self.assertIn("src/source.data", report)
+        self.assertNotIn("src/unrelated.data", report)
+        self.assertNotIn("src/untracked.data", report)
+
+    def test_project_checks_disclose_paths_outside_the_commit(self) -> None:
+        self.adapter("pass")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "fixture")
+        self.write("src/source.data", "clean change\n")
+        self.git("add", "src/source.data")
+        self.assertNotIn("outside this commit", self.gate("--staged", expected=0).stderr)
         self.write("src/untracked.data", "new input\n")
-        self.gate("--staged", expected=2)
-        self.git("add", "src/untracked.data")
-        (self.root / "src/untracked.data").unlink()
-        self.gate("--staged", expected=2)
+        self.assertIn("1 unstaged or untracked path(s) outside this commit", self.gate("--staged", expected=0).stderr)
 
     def test_incomplete_scan_cannot_create_update_or_prune_baseline(self) -> None:
         self.adapter("error")

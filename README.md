@@ -118,7 +118,7 @@ slopgate --self-test --config .slopgate/config.toml
 
 Exit **0** means complete with no blocking findings. Exit **1** means complete with blocking policy findings. Exit **2** means configuration or required analysis was incomplete. Infrastructure failures cannot be suppressed or absorbed into a baseline. Structured output includes findings, errors and per-check coverage; an optional failure is not disguised as a completed check.
 
-The staged gate conservatively refuses partial staging, relevant missing working-tree files and untracked inputs. It does not stash or reset user work. Config-only, lockfile-only and deletion-only changes still run applicable project checks. This v1 policy is intentionally stricter than pretending a working-tree scan validates a different Git index.
+The staged gate refuses a commit when a file in it differs from the working tree, because the scan reads the working tree: partial staging, or a staged file that has since been removed. It does not stash or reset user work. Unstaged and untracked files outside the commit do not block it and are not scanned by file-scoped rules. Project-wide checks such as `tsc` still read the whole working tree, so the gate prints how many such files exist when it runs one. Config-only, lockfile-only and deletion-only changes still run applicable project checks.
 
 ## Baselines and rule proof
 
