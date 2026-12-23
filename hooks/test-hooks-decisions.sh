@@ -195,9 +195,9 @@ if [ "${host%%-*}" = linux ]; then
 fi
 
 echo "== commit-hook reaches the engine only for a commit in a slopgate project =="
-commit_chk() { # expected_calls  directory  label  command
+commit_chk() { # expected_calls  directory  label  command  [members before it]
   : > "$CALLS"
-  (cd "$2" && printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$4" |
+  (cd "$2" && printf '{"tool_name":"Bash","tool_input":{%s"command":"%s"}}' "${5:-}" "$4" |
     env -u GIT_DIR -u GIT_WORK_TREE bash "$PKG/hooks/commit-hook.sh" >/dev/null 2>&1); RC=$?
   local calls; calls=$(grep -c '^args:--staged' "$CALLS")
   if [ "$RC" -eq 0 ] && [ "$calls" -eq "$1" ]; then echo "PASS ($RC) $3"; pass=$((pass+1))
@@ -206,11 +206,24 @@ commit_chk() { # expected_calls  directory  label  command
 commit_chk 1 "$SITE"     "a commit is checked"                        'git commit -m x'
 commit_chk 1 "$SITE/src" "a commit from a subdirectory is checked"    'git add a \u0026\u0026 git\tcommit -m x'
 commit_chk 0 "$SITE"     "a command that only mentions a commit"      'git log --grep commit'
+commit_chk 0 "$SITE"     "the words on separate lines"                'echo git\ncommit'
+commit_chk 0 "$SITE"     "a commit only in the description"           'ls","description":"git commit'
+commit_chk 1 "$SITE"     "a commit behind escaped quotes"             'echo \"a\\\\\" \u0026\u0026 git  commit -m \"x\"'
+commit_chk 1 "$SITE"     "an escaped space is decoded"                'git\u0020commit -m x'
+commit_chk 1 "$SITE"     "a command that is not the first member"     'git commit -m x' '"description":"d",'
 commit_chk 0 "$PLAIN"    "a commit in a repository without a config"  'git commit -m x'
 commit_chk 0 "$LOOSE"    "a commit outside git"                       'git commit -m x'
 commit_chk 1 "$SITE/.git/trees/one" "a commit in a work tree below .git" 'git commit -m x'
 commit_chk 0 "$SITE/vendored" "a commit in a nested repository"       'git commit -m x'
 commit_chk 1 "$PLAIN/.git/modules/part" "a commit from a submodule's git directory" 'git commit -m x'
+
+if [ "${host%%-*}" = linux ]; then
+  : > "$CALLS"
+  (cd "$SITE" && printf '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"}}' |
+    env -i HOME="$SANDBOX" CALLS="$CALLS" PATH="$(git --exec-path)" SLOPGATE_SYSTEM_RUNTIME= /bin/bash "$PKG/hooks/commit-hook.sh" >/dev/null 2>&1)
+  if [ "$(grep -c '^args:--staged' "$CALLS")" -eq 1 ]; then echo "PASS (0) a host without a runtime still checks commits"; pass=$((pass+1));
+  else echo "FAIL a host without a runtime skips commits"; fail=$((fail+1)); fi
+fi
 
 echo "== session-start (0, records model, no crash) =="
 chk session-start.sh 0 "session-start records model"     '{"model":"opus","session_id":"s1","cwd":"'"$PWD"'"}'

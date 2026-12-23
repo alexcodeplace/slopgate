@@ -1,13 +1,10 @@
 //! Language-neutral policy-gate coordinator (SG-ARCH-001, SG-GATE-001).
-use crate::ast_engine::{run_ast_grep_scan, AstGrepScanOpts};
+use crate::ast_engine::{run_ast_grep_scan, AstGrepScanOpts, RuleLoading};
 use crate::checkers::health::{update_checker_health, CheckerOutcome};
 use crate::checkers::index::{Checker, CheckerRunOpts, CheckerRunResult, CheckerScope};
 use crate::checkers::shared::{emit_stage_progress, ensure_cache_dir, map_limit};
 use crate::config::ResolvedConfig;
-use crate::enumerate::{
-    count_paths_outside_commit, list_source_files, require_staged_paths_match_worktree,
-    staged_identity, EnumerateCtx, EnumerateMode,
-};
+use crate::enumerate::{list_source_files, EnumerateCtx, EnumerateMode, ProposedCommit};
 use crate::hash::line_hash;
 use crate::protocol::{run_adapter, AdapterTier, ExternalAdapterConfig};
 use crate::ratchet::{filter_new, load_baseline, staged_renames};
@@ -18,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +202,13 @@ impl Work<'_> {
     }
 }
 
+/// Every project of a user shares the records. Without a home directory there are none.
+fn load_records() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    home.is_absolute()
+        .then(|| home.join(".slopgate/cache/ast-rules"))
+}
+
 pub fn collect_violations(
     mode: Mode,
     config: &ResolvedConfig,
@@ -217,15 +221,9 @@ pub fn collect_violations(
         result.errors = errors;
         return result;
     }
-    if mode == Mode::Staged {
-        if let Err(error) = require_staged_paths_match_worktree(Path::new(&config.repo_root)) {
-            result.errors.push(error);
-            return result;
-        }
-    }
-    let proposed_tree = if mode == Mode::Staged {
-        match staged_identity(Path::new(&config.repo_root)) {
-            Ok(identity) => Some(identity),
+    let proposed = if mode == Mode::Staged {
+        match ProposedCommit::read(Path::new(&config.repo_root)) {
+            Ok(commit) => Some(commit),
             Err(error) => {
                 result.errors.push(error);
                 return result;
@@ -238,10 +236,10 @@ pub fn collect_violations(
     emit_stage_progress("discovery", "start", None);
     let files = match list_source_files(
         &enumerate_ctx(config),
-        match mode {
-            Mode::File => EnumerateMode::File(file_target.unwrap_or("")),
-            Mode::Staged => EnumerateMode::Staged,
-            Mode::Full => EnumerateMode::Walk,
+        match (mode, &proposed) {
+            (Mode::File, _) => EnumerateMode::File(file_target.unwrap_or("")),
+            (_, Some(commit)) => EnumerateMode::Staged(commit),
+            (_, None) => EnumerateMode::Walk,
         },
     ) {
         Ok(files) => files,
@@ -290,7 +288,12 @@ pub fn collect_violations(
             config,
             Some(&files),
             &AstGrepScanOpts {
-                applicable_rules_only: mode == Mode::File,
+                rules: match mode {
+                    Mode::File => RuleLoading::Applicable,
+                    Mode::Staged => RuleLoading::CompleteOnce,
+                    Mode::Full => RuleLoading::Complete,
+                },
+                load_records: load_records(),
                 timeout_ms: Some(if tier == Tier::Fast { 5_000 } else { 60_000 }),
                 ..Default::default()
             },
@@ -382,8 +385,9 @@ pub fn collect_violations(
             });
         }
     }
-    if mode == Mode::Staged && work.iter().any(|item| item.scope() != CheckerScope::Files) {
-        match count_paths_outside_commit(Path::new(&config.repo_root)) {
+    let reads_project = work.iter().any(|item| item.scope() != CheckerScope::Files);
+    if let (Some(commit), true) = (&proposed, reads_project) {
+        match commit.count_paths_outside(Path::new(&config.repo_root)) {
             Ok(0) => {}
             Ok(count) => result.notices.push(format!(
                 "checks that are not limited to committed files may also read {count} unstaged or untracked path(s) outside this commit"
@@ -497,20 +501,16 @@ pub fn collect_violations(
         }
         result.violations.extend(output.violations);
     }
-    if mode == Mode::Staged {
-        if let Err(error) = require_staged_paths_match_worktree(Path::new(&config.repo_root)) {
-            result
-                .errors
-                .push(format!("staged inputs changed during execution: {error}"));
-        }
-    }
-    if let Some(before) = proposed_tree {
-        match staged_identity(Path::new(&config.repo_root)) {
-            Ok(after) if before == after => {}
+    // Findings describe the commit only if it did not change while files were read.
+    if let (Some(before), true) = (&proposed, reads_project || !files.is_empty()) {
+        match ProposedCommit::read(Path::new(&config.repo_root)) {
+            Ok(after) if after.is_same_change(before) => {}
             Ok(_) => result.errors.push(
                 "proposed commit tree changed during checking; rerun on stable inputs".into(),
             ),
-            Err(error) => result.errors.push(error),
+            Err(error) => result
+                .errors
+                .push(format!("staged inputs changed during execution: {error}")),
         }
     }
     if mode == Mode::Staged && tier == Tier::Commit {
@@ -709,7 +709,8 @@ pub fn run_gate_with_stderr(
                 "no baseline — run: slopgate baseline --config <config> to absorb pre-existing violations",
             );
         }
-        let renames = if mode == Mode::Staged {
+        // Renames only decide whether a finding is already in the baseline.
+        let renames = if mode == Mode::Staged && !violations.is_empty() && !bl.entries.is_empty() {
             match staged_renames(Path::new(&config.repo_root)) {
                 Ok(renames) => renames,
                 Err(error) => {

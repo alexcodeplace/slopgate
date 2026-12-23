@@ -1,12 +1,13 @@
-//! Narrows a structural scan of one file to the rules whose own path lists allow it.
+//! Narrows a structural scan to the rules whose own path lists allow a scanned file.
 //!
 //! ast-grep prepares every configured rule before it reads a file, which costs far
-//! more than scanning one file. A rule is left out only when its `files` or
-//! `ignores` list proves that ast-grep would not apply it to the target. Whatever
+//! more than scanning a few files. A rule is left out only when its `files` or
+//! `ignores` list proves that ast-grep would not apply it to any target. Whatever
 //! this reader does not recognize keeps the rule or gives up on narrowing, and the
 //! caller loads the complete directories whenever the narrowed run is not verified.
 
 use crate::glob::StarGlob;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -16,55 +17,84 @@ use walkdir::WalkDir;
 /// What YAML accepts between two tokens on a line. Other white space is text.
 const BLANK: [char; 2] = [' ', '\t'];
 
+/// Every configured rule file with its unchanged text.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Selection {
-    /// The selected rule files with their unchanged text. Each path is distinct and keeps
-    /// the file's own name, which ast-grep gives to a rule without an identifier.
-    pub rules: Vec<(PathBuf, String)>,
-    pub configured: usize,
+pub(super) struct RuleFiles(Vec<RuleFile>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RuleFile {
+    /// Distinct for each file. It keeps the file's own name, which ast-grep gives to a
+    /// rule without an identifier.
+    pub path: PathBuf,
+    pub text: String,
 }
 
-/// `None` when the complete rule directories have to be loaded instead.
-pub(super) fn select(directories: &[String], target: &str) -> Option<Selection> {
-    // Only a normalized path is sure to be compared the way ast-grep compares it.
-    if target.contains('\\')
-        || target
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-    {
-        return None;
-    }
-    let mut selection = Selection {
-        rules: Vec::new(),
-        configured: 0,
-    };
-    for (index, directory) in directories.iter().enumerate() {
-        for entry in WalkDir::new(directory).sort_by_file_name() {
-            let entry = entry.ok()?;
-            if entry.depth() == 0 {
-                if entry.file_type().is_dir() {
+impl RuleFiles {
+    /// `None` when the complete rule directories have to be loaded instead.
+    pub fn read(directories: &[String]) -> Option<Self> {
+        let mut rules = Vec::new();
+        for (index, directory) in directories.iter().enumerate() {
+            for entry in WalkDir::new(directory).sort_by_file_name() {
+                let entry = entry.ok()?;
+                if entry.depth() == 0 {
+                    if entry.file_type().is_dir() {
+                        continue;
+                    }
+                    return None;
+                }
+                // ast-grep skips hidden entries and does not follow links.
+                if entry.path_is_symlink() || entry.file_name().to_str()?.starts_with('.') {
+                    return None;
+                }
+                let extension = entry.path().extension().and_then(|value| value.to_str());
+                if !entry.file_type().is_file() || !matches!(extension, Some("yml" | "yaml")) {
                     continue;
                 }
-                return None;
-            }
-            // ast-grep skips hidden entries and does not follow links.
-            if entry.path_is_symlink() || entry.file_name().to_str()?.starts_with('.') {
-                return None;
-            }
-            let extension = entry.path().extension().and_then(|value| value.to_str());
-            if !entry.file_type().is_file() || !matches!(extension, Some("yml" | "yaml")) {
-                continue;
-            }
-            let text = fs::read_to_string(entry.path()).ok()?;
-            selection.configured += 1;
-            if may_apply(single_document(&text)?, target) {
+                let text = fs::read_to_string(entry.path()).ok()?;
+                single_document(&text)?;
                 let name = entry.path().strip_prefix(directory).ok()?;
                 let path = Path::new(&index.to_string()).join(name);
-                selection.rules.push((path, text));
+                rules.push(RuleFile { path, text });
             }
         }
+        (!rules.is_empty()).then_some(Self(rules))
     }
-    (selection.configured > 0).then_some(selection)
+
+    pub fn files(&self) -> &[RuleFile] {
+        &self.0
+    }
+
+    /// Differs whenever a rule is added, removed, renamed or edited.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for rule in &self.0 {
+            for part in [
+                rule.path.as_os_str().as_encoded_bytes(),
+                rule.text.as_bytes(),
+            ] {
+                digest.update((part.len() as u64).to_le_bytes());
+                digest.update(part);
+            }
+        }
+        digest.finalize().into()
+    }
+
+    /// The rules that can apply to at least one target. `None` as for [`Self::read`].
+    pub fn applicable(&self, targets: &[String]) -> Option<Vec<&RuleFile>> {
+        // Only a normalized path is sure to be compared the way ast-grep compares it.
+        let normalized = |target: &String| {
+            !target.contains('\\')
+                && !target
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+        };
+        targets.iter().all(normalized).then(|| {
+            let can_apply = |rule: &&RuleFile| {
+                single_document(&rule.text).is_none_or(|rule| may_apply(rule, targets))
+            };
+            self.0.iter().filter(can_apply).collect()
+        })
+    }
 }
 
 /// The file's only YAML document, without its start marker.
@@ -79,23 +109,33 @@ fn single_document(text: &str) -> Option<&str> {
     plain.then_some(body)
 }
 
-fn may_apply(rule: &str, target: &str) -> bool {
+fn may_apply(rule: &str, targets: &[String]) -> bool {
     // ast-grep lets one star cross separators and other glob tools do not. Read it
     // the wide way to keep a rule and the narrow way to drop one, so neither
     // reading can lose a rule that would have run.
     let lists = path_lists(rule);
-    let ignored = lists.ignores.is_some_and(|globs| {
-        globs
-            .iter()
-            .any(|glob| is_plain(glob) && StarGlob::new(glob).is_match(target))
-    });
-    let included = lists.files.is_none_or(|globs| {
-        globs.is_empty()
-            || globs
-                .iter()
-                .any(|glob| !is_plain(glob) || StarGlob::crossing_separators(glob).is_match(target))
-    });
-    included && !ignored
+    let ignores: Vec<StarGlob> = lists
+        .ignores
+        .into_iter()
+        .flatten()
+        .filter(|glob| is_plain(glob))
+        .map(StarGlob::new)
+        .collect();
+    let files: Option<Vec<StarGlob>> = lists
+        .files
+        .filter(|globs| !globs.is_empty() && globs.iter().all(|glob| is_plain(glob)))
+        .map(|globs| {
+            globs
+                .into_iter()
+                .map(StarGlob::crossing_separators)
+                .collect()
+        });
+    targets.iter().any(|target| {
+        let included = files
+            .as_ref()
+            .is_none_or(|globs| globs.iter().any(|glob| glob.is_match(target)));
+        included && !ignores.iter().any(|glob| glob.is_match(target))
+    })
 }
 
 /// Globs whose meaning does not depend on the tool: ordinary path components, single
@@ -376,7 +416,27 @@ mod tests {
                 true,
             ),
         ] {
-            assert_eq!(may_apply(rule, target), expected, "{rule:?} {target}");
+            let targets = [target.to_string()];
+            assert_eq!(may_apply(rule, &targets), expected, "{rule:?} {target}");
+        }
+    }
+
+    #[test]
+    fn a_rule_stays_when_any_target_needs_it() {
+        for (rule, targets, expected) in [
+            ("files: ['src/**']", ["lib/a.x", "src/a.x"], true),
+            ("files: ['src/**']", ["lib/a.x", "lib/b.x"], false),
+            ("ignores: ['src/**']", ["lib/a.x", "src/a.x"], true),
+            ("ignores: ['src/**']", ["src/a.x", "src/b.x"], false),
+            // No single target is both included and not ignored.
+            (
+                "files: ['src/**']\nignores: ['src/a.x']",
+                ["src/a.x", "lib/a.x"],
+                false,
+            ),
+        ] {
+            let targets = targets.map(String::from);
+            assert_eq!(may_apply(rule, &targets), expected, "{rule:?} {targets:?}");
         }
     }
 
@@ -392,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_unchanged_rule_files_and_counts_every_rule() {
+    fn keeps_every_rule_file_unchanged_and_selects_by_target() {
         let (_keep, mut directories) = rules(&[
             ("b.yml", "---\nid: b\nfiles: ['src/**']\n"),
             ("nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
@@ -401,24 +461,43 @@ mod tests {
         ]);
         let (_keep, more) = rules(&[("b.yml", "severity: error\n")]);
         directories.extend(more);
-        let selected = |path: &str, text: &str| (PathBuf::from(path), text.to_string());
-        assert_eq!(
-            select(&directories, "src/a.x"),
-            Some(Selection {
-                rules: vec![
-                    selected("0/b.yml", "---\nid: b\nfiles: ['src/**']\n"),
-                    selected("0/nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
-                    selected("1/b.yml", "severity: error\n"),
-                ],
-                configured: 4,
+        let read = RuleFiles::read(&directories).unwrap();
+        let rule = |path: &str, text: &str| RuleFile {
+            path: PathBuf::from(path),
+            text: text.to_string(),
+        };
+        let expected = [
+            rule("0/a.yml", "id: a\nfiles: ['lib/**']\n"),
+            rule("0/b.yml", "---\nid: b\nfiles: ['src/**']\n"),
+            rule("0/nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
+            rule("1/b.yml", "severity: error\n"),
+        ];
+        assert_eq!(read.files(), expected);
+        let selected = |targets: &[&str]| {
+            let targets: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            read.applicable(&targets).map(|rules| {
+                rules
+                    .iter()
+                    .map(|rule| rule.path.clone())
+                    .collect::<Vec<_>>()
             })
-        );
+        };
+        let paths = |indexes: &[usize]| {
+            Some(
+                indexes
+                    .iter()
+                    .map(|index| expected[*index].path.clone())
+                    .collect(),
+            )
+        };
+        assert_eq!(selected(&["src/a.x"]), paths(&[1, 2, 3]));
+        assert_eq!(selected(&["src/a.x", "lib/a.x"]), paths(&[0, 1, 2, 3]));
         for target in ["/src/a.x", "./src/a.x", "src/../src/a.x", "src\\a.x"] {
-            assert_eq!(select(&directories, target), None, "{target}");
+            assert_eq!(selected(&["src/a.x", target]), None, "{target}");
         }
-        assert_eq!(select(&["missing-directory".into()], "src/a.x"), None);
+        assert_eq!(RuleFiles::read(&["missing-directory".into()]), None);
         let (_keep, empty) = rules(&[("README.md", "not a rule")]);
-        assert_eq!(select(&empty, "src/a.x"), None);
+        assert_eq!(RuleFiles::read(&empty), None);
     }
 
     #[test]
@@ -431,7 +510,7 @@ mod tests {
             ("separator.yml", "id: a\u{2028}files: ['lib/**']\n"),
         ] {
             let (_keep, directories) = rules(&[(name, text)]);
-            assert_eq!(select(&directories, "src/a.x"), None, "{name}");
+            assert_eq!(RuleFiles::read(&directories), None, "{name}");
         }
     }
 
@@ -443,8 +522,7 @@ mod tests {
             .arg(keep.path().join("b.yml"))
             .status();
         assert!(pipe.unwrap().success());
-        let selection = select(&directories, "src/a.x").unwrap();
-        assert_eq!((selection.rules.len(), selection.configured), (1, 1));
+        assert_eq!(RuleFiles::read(&directories).unwrap().files().len(), 1);
     }
 
     #[cfg(unix)]
@@ -452,6 +530,6 @@ mod tests {
     fn gives_up_on_linked_rule_files() {
         let (keep, directories) = rules(&[("a.yml", "id: a\n")]);
         std::os::unix::fs::symlink(keep.path().join("a.yml"), keep.path().join("b.yml")).unwrap();
-        assert_eq!(select(&directories, "src/a.x"), None);
+        assert_eq!(RuleFiles::read(&directories), None);
     }
 }

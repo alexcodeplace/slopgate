@@ -3,10 +3,13 @@
 //! Missing binary → `available: false` + reason — never panics.
 
 mod applicable_rules;
+mod loadable_rules;
 
 use crate::config::ResolvedConfig;
 use crate::report::Violation;
 use crate::temp::with_temp_dir_in;
+use applicable_rules::{RuleFile, RuleFiles};
+use loadable_rules::LoadRecord;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
@@ -24,14 +27,28 @@ pub struct AstGrepScanResult {
     pub inspection: Vec<String>,
 }
 
+/// Which configured rules a scan loads. Leaving rules out never changes the findings, only
+/// whether a rule that ast-grep cannot load is noticed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuleLoading {
+    /// Every rule has to load.
+    #[default]
+    Complete,
+    /// Every rule has to load, but a set that already did is not loaded again to show it.
+    CompleteOnce,
+    /// Only rules whose own path lists can include a target have to load.
+    Applicable,
+}
+
 /// Options for [`run_ast_grep_scan`].
 #[derive(Debug, Clone, Default)]
 pub struct AstGrepScanOpts {
     /// Allow directory targets for explicitly configured fixture self-tests.
     pub raw_targets: bool,
-    /// Load only the rules whose own path lists can include the target. Applies to
-    /// a scan of exactly one file and never changes which findings it reports.
-    pub applicable_rules_only: bool,
+    pub rules: RuleLoading,
+    /// Directory that remembers rule sets which loaded completely. Without it,
+    /// [`RuleLoading::CompleteOnce`] loads every rule each time.
+    pub load_records: Option<PathBuf>,
     /// Total AST execution budget, excluding bounded executable resolution.
     pub timeout_ms: Option<u64>,
     /// Overrides `PATH` for ast-grep resolution only (unit tests).
@@ -49,12 +66,14 @@ pub struct AstGrepParseResult {
 /// Resolve `node_modules/.bin/ast-grep` under `repo_root`, then `ast-grep` on PATH.
 /// Returns `(None, "")` when neither is available.
 pub fn resolve_ast_grep_bin(repo_root: &Path) -> (Option<PathBuf>, String) {
-    resolve_ast_grep_bin_inner(repo_root, None)
+    resolve_ast_grep_bin_inner(repo_root, None, &|_| false)
 }
 
+/// A PATH candidate has to show that it runs, unless `known_to_run` already knows.
 fn resolve_ast_grep_bin_inner(
     repo_root: &Path,
     path_env: Option<&OsStr>,
+    known_to_run: &dyn Fn(&Path) -> bool,
 ) -> (Option<PathBuf>, String) {
     if let Some(local) = resolve_local_bin(repo_root) {
         return (Some(local), "local".into());
@@ -72,9 +91,13 @@ fn resolve_ast_grep_bin_inner(
         if !candidate.is_file() {
             continue;
         }
-        let output =
-            crate::process::run_tool(&candidate, &["--version"], Some(repo_root), Some(2_000));
-        if output.ok && output.status == Some(0) {
+        let runs = known_to_run(&candidate) || {
+            let version = ["--version"];
+            let output =
+                crate::process::run_tool(&candidate, &version, Some(repo_root), Some(2_000));
+            output.ok && output.status == Some(0)
+        };
+        if runs {
             return (Some(candidate), "path".into());
         }
     }
@@ -315,14 +338,29 @@ fn run_ast_grep_scan_in(
         }
     }
     let repo_root = Path::new(&config.repo_root);
+    let rules = match opts.rules {
+        RuleLoading::Complete => None,
+        RuleLoading::CompleteOnce | RuleLoading::Applicable => {
+            RuleFiles::read(&config.ast_rule_dirs)
+        }
+    };
+    let digest = rules.as_ref().map(RuleFiles::digest);
+    let record_for =
+        |binary: &Path| LoadRecord::new(opts.load_records.as_deref()?, binary, digest.as_ref()?);
     let (bin, source) = if let Some(binary) = &config.ast_binary {
         (Some(PathBuf::from(binary)), "configured".into())
     } else {
-        resolve_ast_grep_bin_inner(repo_root, opts.path_env.as_deref().map(OsStr::new))
+        resolve_ast_grep_bin_inner(
+            repo_root,
+            opts.path_env.as_deref().map(OsStr::new),
+            // This executable completed a scan with the same rules before.
+            &|binary| record_for(binary).is_some_and(|record| record.exists()),
+        )
     };
     let Some(bin) = bin else {
         return failed(MISSING_BIN_MSG.to_string());
     };
+    let record = record_for(&bin);
     let scan = ScanRun {
         bin: &bin,
         repo_root,
@@ -331,17 +369,27 @@ fn run_ast_grep_scan_in(
         budget_ms: opts.timeout_ms.unwrap_or(60_000),
         started: std::time::Instant::now(),
     };
-    let narrowed = match targets.as_slice() {
-        [target] if opts.applicable_rules_only => {
-            scan.with_applicable_rules(&config.ast_rule_dirs, target, temp_base.as_ref())
-        }
-        _ => None,
-    };
+    let may_narrow =
+        opts.rules == RuleLoading::Applicable || record.as_ref().is_some_and(LoadRecord::exists);
+    let narrowed = rules
+        .as_ref()
+        .filter(|_| may_narrow)
+        .and_then(|rules| scan.with_applicable_rules(rules, temp_base.as_ref()));
     let mut result = narrowed.unwrap_or_else(|| {
-        scan.execute(
+        let result = scan.execute(
             RuleSource::Directories(&config.ast_rule_dirs),
             temp_base.as_ref(),
-        )
+        );
+        if let (Some(rules), Some(record)) = (&rules, &record) {
+            let complete = result.available
+                && result.errors.is_empty()
+                && loaded_rules(&result.inspection) == Some(rules.files().len());
+            // The record is about the files ast-grep loaded, not about an older reading.
+            if complete && RuleFiles::read(&config.ast_rule_dirs).as_ref() == Some(rules) {
+                record.write();
+            }
+        }
+        result
     });
     if source == "path" && result.available {
         result.warnings.insert(
@@ -367,24 +415,24 @@ fn failed(message: String) -> AstGrepScanResult {
 enum RuleSource<'a> {
     /// Every rule file in the configured directories.
     Directories(&'a [String]),
-    /// The rule files that can apply to the scanned file.
-    Selected(&'a [(PathBuf, String)]),
+    /// The rule files that can apply to a scanned file.
+    Selected(&'a [&'a RuleFile]),
 }
 
 /// Copies selected rule files to a directory of their own and returns its path. ast-grep
 /// has to find them the way it finds the configured ones: rules on its command line resolve
 /// linked paths differently and switch off its report of unused suppressions.
-fn write_rules(workspace: &Path, rules: &[(PathBuf, String)]) -> std::io::Result<String> {
+fn write_rules(workspace: &Path, rules: &[&RuleFile]) -> std::io::Result<String> {
     // ast-grep skips rule files that git ignores. This marker keeps the ignore files of
     // a work tree around the temporary directory from applying here.
     fs::create_dir(workspace.join(".git"))?;
     let directory = workspace.join("rules");
-    for (path, text) in rules {
-        let path = directory.join(path);
+    for rule in rules {
+        let path = directory.join(&rule.path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, text)?;
+        fs::write(path, &rule.text)?;
     }
     Ok(directory.to_string_lossy().into_owned())
 }
@@ -399,38 +447,39 @@ struct ScanRun<'a> {
 }
 
 impl ScanRun<'_> {
-    /// A scan with only the rules that can apply to `target`. `None` leaves the
+    /// A scan with only the rules that can apply to a target. `None` leaves the
     /// decision to the complete rule directories: when narrowing is not possible,
     /// when ast-grep did not load exactly the selected rules, and after any failure,
     /// so that errors name the rule file they come from.
     fn with_applicable_rules(
         &self,
-        directories: &[String],
-        target: &str,
+        rules: &RuleFiles,
         temp_base: &Path,
     ) -> Option<AstGrepScanResult> {
+        let selected = rules.applicable(self.targets)?;
         // Which suppression comments are unused depends on every rule.
-        let source = fs::read_to_string(self.repo_root.join(target)).ok()?;
-        if source.contains("ast-grep-ignore") {
-            return None;
+        for target in self.targets {
+            let source = fs::read_to_string(self.repo_root.join(target)).ok()?;
+            if source.contains("ast-grep-ignore") {
+                return None;
+            }
         }
-        let selection = applicable_rules::select(directories, target)?;
-        if selection.rules.is_empty() {
+        if selected.is_empty() {
             return Some(AstGrepScanResult {
                 available: true,
                 violations: vec![],
                 errors: vec![],
                 warnings: vec![],
                 inspection: vec![format!(
-                    "none of the {} configured AST rules can apply to this file",
-                    selection.configured
+                    "none of the {} configured AST rules can apply to the selected files",
+                    rules.files().len()
                 )],
             });
         }
-        let result = self.execute(RuleSource::Selected(&selection.rules), temp_base);
+        let result = self.execute(RuleSource::Selected(&selected), temp_base);
         let verified = result.available
             && result.errors.is_empty()
-            && loaded_rules(&result.inspection) == Some(selection.rules.len());
+            && loaded_rules(&result.inspection) == Some(selected.len());
         verified.then_some(result)
     }
 
@@ -641,9 +690,26 @@ mod tests {
     fn resolve_none_when_absent() {
         let dir = TempDir::new().unwrap();
         let (bin, source) =
-            resolve_ast_grep_bin_inner(dir.path(), Some(OsStr::new("/nonexistent")));
+            resolve_ast_grep_bin_inner(dir.path(), Some(OsStr::new("/nonexistent")), &|_| true);
         assert!(bin.is_none());
         assert!(source.is_empty());
+    }
+
+    #[test]
+    fn a_path_candidate_has_to_run_unless_it_is_known_to() {
+        let dir = TempDir::new().unwrap();
+        let candidate = dir.path().join(if cfg!(windows) {
+            "ast-grep.exe"
+        } else {
+            "ast-grep"
+        });
+        fs::write(&candidate, "not an executable").unwrap();
+        let resolve = |known: bool| {
+            let path = Some(dir.path().as_os_str());
+            resolve_ast_grep_bin_inner(Path::new("/nonexistent"), path, &|_| known)
+        };
+        assert_eq!(resolve(false), (None, String::new()));
+        assert_eq!(resolve(true), (Some(candidate), "path".into()));
     }
 
     #[test]
@@ -952,12 +1018,91 @@ mod tests {
             config,
             Some(&[file.to_string()]),
             &AstGrepScanOpts {
-                applicable_rules_only: true,
+                rules: RuleLoading::Applicable,
                 ..Default::default()
             },
         );
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
         (result, calls)
+    }
+
+    /// What a commit check of these files makes ast-grep load: "complete", "narrowed" or
+    /// nothing.
+    #[cfg(unix)]
+    fn commit_scan(
+        dir: &TempDir,
+        config: &ResolvedConfig,
+        files: &[&str],
+    ) -> (AstGrepScanResult, &'static str) {
+        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+        let result = run_ast_grep_scan(
+            config,
+            Some(&files),
+            &AstGrepScanOpts {
+                rules: RuleLoading::CompleteOnce,
+                load_records: Some(dir.path().join("records")),
+                ..Default::default()
+            },
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        let _ = fs::remove_file(dir.path().join("calls"));
+        let loaded = match calls.as_str() {
+            "" => "nothing",
+            "=====\n" => "complete",
+            "=====\nid: near\nfiles: ['src/**']\n" => "narrowed",
+            _ => panic!("{calls}"),
+        };
+        (result, loaded)
+    }
+
+    #[cfg(unix)]
+    const COUNTING_SCAN: &str = "n=2; [ -d \"$rules\" ] && n=1; \
+         echo \"sg: summary|rule: effectiveRuleCount=$n,skippedRuleCount=0\" >&2; echo '[]'";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_check_loads_every_rule_until_all_of_them_loaded() {
+        let (dir, config) = narrowing_fixture(COUNTING_SCAN);
+        let loaded = |files: &[&str]| {
+            let (got, loaded) = commit_scan(&dir, &config, files);
+            assert!(got.available && got.errors.is_empty(), "{got:?}");
+            loaded
+        };
+        assert_eq!(loaded(&["src/a.x"]), "complete");
+        assert_eq!(loaded(&["src/a.x"]), "narrowed");
+        assert_eq!(loaded(&["src/a.x", "other/a.x"]), "narrowed");
+        assert_eq!(loaded(&["other/a.x"]), "nothing");
+        fs::write(
+            dir.path().join("rules/far.yml"),
+            "id: far\nfiles: ['far/**']\n",
+        )
+        .unwrap();
+        assert_eq!(loaded(&["other/a.x"]), "complete");
+        assert_eq!(loaded(&["other/a.x"]), "nothing");
+        fs::write(dir.path().join("other/a.x"), "// ast-grep-ignore\n").unwrap();
+        assert_eq!(loaded(&["src/a.x", "other/a.x"]), "complete");
+    }
+
+    /// A rule that does not load is reported by every commit check, not just the first.
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_set_that_did_not_load_completely_is_never_remembered() {
+        let one_missing = "echo 'sg: summary|rule: effectiveRuleCount=1,skippedRuleCount=0' >&2";
+        for (script, errors) in [
+            ("echo 'Error: Cannot parse rule' >&2; exit 8", 1),
+            (
+                &format!("{one_missing}; echo 'Error: odd' >&2; echo '[]'"),
+                1,
+            ),
+            (&format!("{one_missing}; echo '[]'"), 0),
+            ("echo '[]'", 0),
+        ] {
+            let (dir, config) = narrowing_fixture(script);
+            for _ in 0..2 {
+                let (got, loaded) = commit_scan(&dir, &config, &["src/a.x"]);
+                assert_eq!((got.errors.len(), loaded), (errors, "complete"), "{script}");
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1001,7 +1146,7 @@ mod tests {
         assert!(got.available && got.errors.is_empty(), "{got:?}");
         assert_eq!(
             got.inspection,
-            vec!["none of the 2 configured AST rules can apply to this file".to_string()]
+            vec!["none of the 2 configured AST rules can apply to the selected files".to_string()]
         );
         assert_eq!(calls, "");
     }

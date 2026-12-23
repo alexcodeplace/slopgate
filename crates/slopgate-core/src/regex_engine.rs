@@ -343,11 +343,12 @@ pub fn evaluate_text_pattern(pattern: &str, flags: &str, text: &str) -> Result<b
 pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// The proof and the engine stay empty until a scanned file needs them.
 struct ScopedPattern<'a> {
     pattern: &'a Pattern,
     include: CompiledGlobs,
     exclude: CompiledGlobs,
-    /// Empty only during a single-file scan, until the file turns out to need it.
+    necessary: OnceCell<Vec<NecessaryClause>>,
     matcher: OnceCell<Matcher>,
 }
 
@@ -362,15 +363,21 @@ impl ScopedPattern<'_> {
             && !self.exclude.is_match(file)
     }
 
-    /// Building an engine costs more than scanning one ordinary file with it. The
+    /// Building an engine costs more than scanning a few ordinary files with it. The
     /// necessary-literal proof needs none, so it goes first: no literal in the
     /// file means no line can match. `Ok(None)` is that proof.
     fn matcher_for(&self, contents: &str) -> Result<Option<&Matcher>, String> {
         if let Some(matcher) = self.matcher.get() {
             return Ok(Some(matcher));
         }
-        let body = normalized_pattern(&self.pattern.pattern, self.flags())?;
-        let necessary = compile_linear_clauses(&body, self.flags().contains('i'));
+        let necessary = match self.necessary.get() {
+            Some(necessary) => necessary,
+            None => {
+                let body = normalized_pattern(&self.pattern.pattern, self.flags())?;
+                self.necessary
+                    .get_or_init(|| compile_linear_clauses(&body, self.flags().contains('i')))
+            }
+        };
         if !necessary.iter().all(|clause| clause.is_match(contents)) {
             return Ok(None);
         }
@@ -552,9 +559,9 @@ fn violation_text(line: &str) -> String {
 
 /// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`.
 ///
-/// `file_mode` scans one edited file and builds only the engines that file needs.
-/// Every other scan builds the complete configured rule set first and fails when
-/// any rule does not compile, whether or not it covers a selected file.
+/// Engines are built for the rules that some file needs. That every rule compiles is
+/// checked when the configuration is loaded, except for the scan of one edited file.
+/// `file_mode` is that scan. It leaves out rules that compare several files.
 pub fn scan_regex_checked(
     config: &ResolvedConfig,
     files: &[String],
@@ -568,16 +575,12 @@ pub fn scan_regex_checked(
             continue;
         }
         let entry = (|| -> Result<ScopedPattern<'_>, String> {
-            let matcher = if file_mode {
-                OnceCell::new()
-            } else {
-                compile_matcher(&p.pattern, p.flags.as_deref().unwrap_or(""))?.into()
-            };
             Ok(ScopedPattern {
                 pattern: p,
                 include: CompiledGlobs::new(p.include_globs.as_deref().unwrap_or(&[]))?,
                 exclude: CompiledGlobs::new(p.exclude_globs.as_deref().unwrap_or(&[]))?,
-                matcher,
+                necessary: OnceCell::new(),
+                matcher: OnceCell::new(),
             })
         })();
         match entry {

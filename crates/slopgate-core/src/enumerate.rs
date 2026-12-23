@@ -1,5 +1,5 @@
 //! Deterministic, fallible, language-neutral source discovery (SG-SCOPE-001).
-use crate::process::run_tool;
+use crate::process::{run_tool, run_tool_with_input};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
@@ -17,7 +17,7 @@ pub struct EnumerateCtx {
 #[derive(Debug, Clone, Copy)]
 pub enum EnumerateMode<'a> {
     File(&'a str),
-    Staged,
+    Staged(&'a ProposedCommit),
     Walk,
 }
 
@@ -36,91 +36,154 @@ pub fn git_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<String>, String>
     output
         .stdout
         .split_terminator('\0')
-        .map(|file| {
-            if file.is_empty()
-                || Path::new(file).is_absolute()
-                || Path::new(file).components().any(|p| {
-                    matches!(
-                        p,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
-                Err(format!(
-                    "git returned an invalid repository-relative path: {file:?}"
-                ))
-            } else {
-                Ok(file.to_string())
-            }
-        })
+        .map(repository_relative)
         .collect()
 }
 
-/// Identify the complete proposed tree, including configuration and deletions.
-/// Comparing before and after analysis detects an adapter or concurrent writer
-/// that changed and staged inputs while leaving a superficially clean worktree.
-pub fn staged_identity(repo_root: &Path) -> Result<String, String> {
-    let result = run_tool(
-        Path::new("git"),
-        &["write-tree"],
-        Some(repo_root),
-        Some(10_000),
-    );
-    let identity = result.stdout.trim();
-    if !result.ok
-        || result.status != Some(0)
-        || ![40, 64].contains(&identity.len())
-        || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn repository_relative(file: &str) -> Result<String, String> {
+    if file.is_empty()
+        || Path::new(file).is_absolute()
+        || Path::new(file).components().any(|p| {
+            matches!(
+                p,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Err(format!(
-            "cannot identify proposed commit tree: {} {}",
-            result.error.unwrap_or_default(),
-            result.stderr
+            "git returned an invalid repository-relative path: {file:?}"
         ));
     }
-    Ok(identity.to_string())
+    Ok(file.to_string())
 }
 
-/// A staged scan reads working-tree files, so it is evidence about the proposed
-/// commit only where the two hold the same content. Paths outside the commit are
-/// not a reason to refuse it. Never stash or rewrite user files.
-pub fn require_staged_paths_match_worktree(repo_root: &Path) -> Result<(), String> {
-    let changed = unstaged_paths(repo_root)?;
-    if changed.is_empty() {
-        return Ok(());
+/// A proposed commit, read from one `git status` so that every part of it describes the
+/// same moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedCommit {
+    /// The current commit, then every staged entry with its modes and object IDs. They
+    /// identify the complete proposed tree, including configuration and deletions.
+    identity: Vec<String>,
+    /// Added and modified paths.
+    written: Vec<String>,
+    /// Tracked paths whose working-tree content is not part of the commit.
+    unstaged: usize,
+}
+
+/// An entry takes about 200 bytes, so this is room for commits of several hundred
+/// thousand files.
+const MAX_STATUS_BYTES: usize = 64 * 1024 * 1024;
+
+impl ProposedCommit {
+    /// A staged scan reads working-tree files, so it is evidence about the proposed
+    /// commit only where the two hold the same content. Paths outside the commit are
+    /// not a reason to refuse it. Never stash or rewrite user files.
+    pub fn read(repo_root: &Path) -> Result<Self, String> {
+        let output = run_tool_with_input(
+            Path::new("git"),
+            &[
+                // A reader must not make a concurrent git command fail on its lock.
+                "--no-optional-locks",
+                "-c",
+                "status.relativePaths=false",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--no-ahead-behind",
+                "--untracked-files=no",
+                "--no-renames",
+                "-z",
+            ],
+            Some(repo_root),
+            Some(10_000),
+            None,
+            MAX_STATUS_BYTES,
+        );
+        if !output.ok || output.status != Some(0) {
+            return Err(format!(
+                "cannot identify proposed commit: {} {}",
+                output.error.unwrap_or_default(),
+                output.stderr.trim()
+            ));
+        }
+        Self::parse(&output.stdout)
     }
-    let proposed: HashSet<String> = git_paths(
-        repo_root,
-        &["diff", "--cached", "--name-only", "-z", "--no-ext-diff"],
-    )?
-    .into_iter()
-    .collect();
-    let differing: Vec<&String> = changed
-        .iter()
-        .filter(|path| proposed.contains(*path))
-        .collect();
-    match differing.first() {
-        None => Ok(()),
-        Some(first) => Err(format!(
-            "staged snapshot is inconsistent: {} path(s) in this commit differ from the working tree, including {first:?}; stage their current content or restore the staged content before checking",
-            differing.len()
-        )),
+
+    fn parse(status: &str) -> Result<Self, String> {
+        if !status.is_empty() && !status.ends_with('\0') {
+            return Err("git returned a non-NUL-terminated status".into());
+        }
+        let mut commit = Self {
+            identity: Vec::new(),
+            written: Vec::new(),
+            unstaged: 0,
+        };
+        let mut differing = Vec::new();
+        for record in status.split_terminator('\0') {
+            if let Some(header) = record.strip_prefix("# ") {
+                if header.starts_with("branch.oid ") {
+                    commit.identity.push(record.to_string());
+                }
+                continue;
+            }
+            // "1 XY sub mH mI mW hH hI path" or, unmerged, "u XY sub m1 m2 m3 mW h1 h2 h3 path"
+            let fields = if record.starts_with("u ") { 11 } else { 9 };
+            let parts: Vec<&str> = record.splitn(fields, ' ').collect();
+            let (staged, unstaged) = match (parts.first(), parts.get(1).map(|xy| xy.as_bytes())) {
+                (Some(&"1"), Some(&[staged, unstaged])) if parts.len() == fields => {
+                    (staged != b'.', unstaged != b'.')
+                }
+                (Some(&"u"), Some(_)) if parts.len() == fields => (true, true),
+                _ => {
+                    return Err(format!(
+                        "git returned an unexpected status record: {record:?}"
+                    ))
+                }
+            };
+            let path = repository_relative(parts[fields - 1])?;
+            commit.unstaged += usize::from(unstaged);
+            if staged {
+                commit.identity.push(record.to_string());
+                if parts[1].starts_with(['A', 'M']) {
+                    commit.written.push(path.clone());
+                }
+                if unstaged {
+                    differing.push(path);
+                }
+            }
+        }
+        if commit
+            .identity
+            .first()
+            .is_none_or(|first| !first.starts_with("# "))
+        {
+            return Err("git did not report the current commit".into());
+        }
+        match differing.first() {
+            None => Ok(commit),
+            Some(first) => Err(format!(
+                "staged snapshot is inconsistent: {} path(s) in this commit differ from the working tree, including {first:?}; stage their current content or restore the staged content before checking",
+                differing.len()
+            )),
+        }
     }
-}
 
-/// Count tracked changes and untracked files that a whole-project check reads
-/// although the proposed commit does not contain them. Meaningful only after
-/// `require_staged_paths_match_worktree` has accepted the commit.
-pub fn count_paths_outside_commit(repo_root: &Path) -> Result<usize, String> {
-    let untracked = git_paths(
-        repo_root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    Ok(unstaged_paths(repo_root)?.len() + untracked.len())
-}
+    /// Whether both describe the same change to the same commit. A difference between
+    /// before and after an analysis reveals a concurrent writer that changed and staged
+    /// inputs while leaving a superficially clean worktree.
+    pub fn is_same_change(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
 
-fn unstaged_paths(repo_root: &Path) -> Result<Vec<String>, String> {
-    git_paths(repo_root, &["diff", "--name-only", "-z", "--no-ext-diff"])
+    /// Count tracked changes and untracked files that a whole-project check reads
+    /// although the proposed commit does not contain them.
+    pub fn count_paths_outside(&self, repo_root: &Path) -> Result<usize, String> {
+        let untracked = git_paths(
+            repo_root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        Ok(self.unstaged + untracked.len())
+    }
 }
 
 pub fn list_source_files(
@@ -140,23 +203,12 @@ pub fn list_source_files(
             validate_source(&root, &rel)?;
             vec![rel]
         }
-        EnumerateMode::Staged => {
-            let files = git_paths(
-                &root,
-                &[
-                    "diff",
-                    "--cached",
-                    "--name-only",
-                    "--diff-filter=ACMR",
-                    "--no-ext-diff",
-                    "-z",
-                ],
-            )?;
+        EnumerateMode::Staged(commit) => {
             let mut selected = Vec::new();
-            for file in files {
-                if applicable(ctx, &file) {
-                    validate_source(&root, &file)?;
-                    selected.push(file);
+            for file in &commit.written {
+                if applicable(ctx, file) {
+                    validate_source(&root, file)?;
+                    selected.push(file.clone());
                 }
             }
             selected
@@ -314,6 +366,10 @@ mod tests {
     fn list_source_files(ctx: &EnumerateCtx, mode: EnumerateMode<'_>) -> Vec<String> {
         super::list_source_files(ctx, mode).expect("fixture discovery")
     }
+    fn staged_files(ctx: &EnumerateCtx) -> Result<Vec<String>, String> {
+        let commit = ProposedCommit::read(&ctx.repo_root)?;
+        super::list_source_files(ctx, EnumerateMode::Staged(&commit))
+    }
     use std::fs;
     use std::process::Command as ProcCommand;
 
@@ -411,12 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn staged_mode_empty_in_non_git_dir() {
+    fn a_directory_outside_git_has_no_proposed_commit() {
         let dir = tempfile::tempdir().unwrap();
         write_tree(dir.path());
-        let ctx = fixture_ctx(dir.path());
-
-        assert!(super::list_source_files(&ctx, EnumerateMode::Staged).is_err());
+        assert!(ProposedCommit::read(dir.path()).is_err());
     }
 
     #[test]
@@ -436,9 +490,10 @@ mod tests {
             .output()
             .unwrap();
 
-        let mut got = list_source_files(&ctx, EnumerateMode::Staged);
-        got.sort();
-        assert_eq!(got, vec!["src/a/foo.test.ts", "src/a/foo.ts"]);
+        assert_eq!(
+            staged_files(&ctx).unwrap(),
+            vec!["src/a/foo.test.ts", "src/a/foo.ts"]
+        );
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -473,15 +528,14 @@ mod tests {
         git_init_commit(dir.path(), &["src/a/foo.ts", "src/b.tsx"]);
         git(dir.path(), &["rm", "src/b.tsx"]);
 
-        let got = list_source_files(&ctx, EnumerateMode::Staged);
+        let got = staged_files(&ctx).unwrap();
         assert!(got.is_empty(), "staged deletion leaked into scan: {got:?}");
     }
 
-    /// A path staged with content but removed from the working tree is still
-    /// listed: the index carries content that is about to be committed, so
-    /// dropping it here would gate nothing while reporting success.
+    /// The index carries content that is about to be committed, so dropping a path
+    /// that is gone from the working tree would gate nothing while reporting success.
     #[test]
-    fn staged_mode_lists_added_path_removed_from_working_tree() {
+    fn staged_mode_refuses_added_path_removed_from_working_tree() {
         let dir = tempfile::tempdir().unwrap();
         write_tree(dir.path());
         let ctx = fixture_ctx(dir.path());
@@ -491,7 +545,7 @@ mod tests {
         git(dir.path(), &["add", "src/staged-then-gone.tsx"]);
         fs::remove_file(dir.path().join("src/staged-then-gone.tsx")).unwrap();
 
-        assert!(super::list_source_files(&ctx, EnumerateMode::Staged).is_err());
+        assert!(staged_files(&ctx).is_err());
     }
 
     #[test]
@@ -503,16 +557,89 @@ mod tests {
         git(dir.path(), &["add", "src/a/foo.ts"]);
         fs::write(dir.path().join("src/b.tsx"), "// unstaged").unwrap();
 
-        assert_eq!(require_staged_paths_match_worktree(dir.path()), Ok(()));
+        let commit = ProposedCommit::read(dir.path()).unwrap();
         // b.tsx is modified; foo.test.ts, hidden.ts and out.ts were never added.
-        assert_eq!(count_paths_outside_commit(dir.path()), Ok(4));
+        assert_eq!(commit.count_paths_outside(dir.path()), Ok(4));
 
         fs::write(dir.path().join("src/a/foo.ts"), "// edited again").unwrap();
-        let error = require_staged_paths_match_worktree(dir.path()).unwrap_err();
+        let error = ProposedCommit::read(dir.path()).unwrap_err();
         assert!(error.contains("1 path(s)") && error.contains("src/a/foo.ts"));
 
         fs::remove_file(dir.path().join("src/a/foo.ts")).unwrap();
-        assert!(require_staged_paths_match_worktree(dir.path()).is_err());
+        assert!(ProposedCommit::read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_proposed_commit_is_the_same_only_with_equal_content_and_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(dir.path());
+        git_init_commit(dir.path(), &["src/a/foo.ts", "src/b.tsx"]);
+        let read = || ProposedCommit::read(dir.path()).unwrap();
+        fs::write(dir.path().join("src/a/foo.ts"), "// one").unwrap();
+        git(dir.path(), &["add", "src/a/foo.ts"]);
+        let before = read();
+
+        fs::write(dir.path().join("src/b.tsx"), "// not part of it").unwrap();
+        assert!(read().is_same_change(&before));
+        fs::write(dir.path().join("src/a/foo.ts"), "// two").unwrap();
+        git(dir.path(), &["add", "src/a/foo.ts"]);
+        assert!(!read().is_same_change(&before));
+        fs::write(dir.path().join("src/a/foo.ts"), "// one").unwrap();
+        git(dir.path(), &["add", "src/a/foo.ts"]);
+        assert!(read().is_same_change(&before));
+        git(dir.path(), &["rm", "--cached", "--quiet", "src/b.tsx"]);
+        assert!(!read().is_same_change(&before));
+        git(dir.path(), &["reset", "--quiet", "src/b.tsx"]);
+        git(
+            dir.path(),
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--only",
+                "-m",
+                "other",
+            ],
+        );
+        assert!(!read().is_same_change(&before));
+    }
+
+    #[test]
+    fn reads_every_status_record_or_fails() {
+        const OID: &str = "78981922613b2afb6025042ff6bd878ac1994e85";
+        let entry =
+            |xy: &str, path: &str| format!("1 {xy} N... 100644 100644 100644 {OID} {OID} {path}\0");
+        let head = format!("# branch.oid {OID}\0# branch.head main\0# stash 2\0");
+        let changes = [
+            entry("A.", "sp ace/a"),
+            entry("M.", "b"),
+            entry("D.", "gone"),
+            entry("T.", "link"),
+            entry(".M", "edited"),
+            entry(".A", "intended"),
+        ];
+        let commit = ProposedCommit::parse(&(head.clone() + &changes.concat())).unwrap();
+        assert_eq!(commit.written, ["sp ace/a", "b"]);
+        assert_eq!((commit.identity.len(), commit.unstaged), (5, 2));
+
+        let unmerged = format!("u UU N... 1 1 1 1 {OID} {OID} {OID} conflict\0");
+        for (record, message) in [
+            (entry("MM", "b"), "1 path(s) in this commit differ"),
+            (unmerged, "including \"conflict\""),
+            (entry("M.", "../out"), "invalid repository-relative path"),
+            (entry("M.", ""), "invalid repository-relative path"),
+            ("1 M. N... 100644\0".into(), "unexpected status record"),
+            ("2 R. rest\0".into(), "unexpected status record"),
+            ("? new\0".into(), "unexpected status record"),
+            (entry("M", "b"), "unexpected status record"),
+            ("1 M.".into(), "non-NUL-terminated"),
+        ] {
+            let error = ProposedCommit::parse(&(head.clone() + &record)).unwrap_err();
+            assert!(error.contains(message), "{record:?}: {error}");
+        }
+        for status in ["", "# branch.head main\0", &entry("M.", "b")] {
+            assert!(ProposedCommit::parse(status).is_err(), "{status:?}");
+        }
     }
 
     #[test]
