@@ -6,6 +6,7 @@ use crate::glob::CompiledGlobs;
 use crate::report::Violation;
 use crate::rules::packs::Pattern;
 use fancy_regex::{Regex, RegexBuilder};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -292,11 +293,40 @@ pub fn evaluate_text_pattern(pattern: &str, flags: &str, text: &str) -> Result<b
 pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-struct CompiledPattern<'a> {
+struct ScopedPattern<'a> {
     pattern: &'a Pattern,
-    re: Matcher,
     include: CompiledGlobs,
     exclude: CompiledGlobs,
+    /// Empty only during a single-file scan, until the file turns out to need it.
+    matcher: OnceCell<Matcher>,
+}
+
+impl ScopedPattern<'_> {
+    fn flags(&self) -> &str {
+        self.pattern.flags.as_deref().unwrap_or("")
+    }
+
+    fn covers(&self, file: &str, is_test_file: bool) -> bool {
+        (!is_test_file || self.pattern.scan_test_files.unwrap_or(false))
+            && (self.include.is_empty() || self.include.is_match(file))
+            && !self.exclude.is_match(file)
+    }
+
+    /// Building an engine costs more than scanning one ordinary file with it. The
+    /// necessary-literal proof needs none, so it goes first: no literal in the
+    /// file means no line can match. `Ok(None)` is that proof.
+    fn matcher_for(&self, contents: &str) -> Result<Option<&Matcher>, String> {
+        if let Some(matcher) = self.matcher.get() {
+            return Ok(Some(matcher));
+        }
+        let body = normalized_pattern(&self.pattern.pattern, self.flags())?;
+        let necessary = compile_necessary_clauses(&body, self.flags().contains('i'));
+        if !necessary.iter().all(|clause| clause.is_match(contents)) {
+            return Ok(None);
+        }
+        let matcher = compile_matcher(&self.pattern.pattern, self.flags())?;
+        Ok(Some(self.matcher.get_or_init(|| matcher)))
+    }
 }
 
 struct LineHit {
@@ -428,6 +458,15 @@ fn translate_js_unicode_escapes(pattern: &str) -> String {
     out
 }
 
+/// Reject a rule the expression parser cannot read, without building an engine.
+/// The scan still compiles every rule it uses and reports one that does not build.
+pub fn check_syntax(pattern: &str, flags: &str) -> Result<(), String> {
+    let body = normalized_pattern(pattern, flags)?;
+    fancy_regex::Expr::parse_tree(&body)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Compile a rule regex for line-by-line scanning (never stateful). Never panics.
 pub fn compile_line_regex(pattern: &str, flags: &str) -> Result<Regex, String> {
     let body = normalized_pattern(pattern, flags)?;
@@ -462,6 +501,10 @@ fn violation_text(line: &str) -> String {
 }
 
 /// Two-pass regex scan mirroring `scanRegex` in `regex-engine.mjs`.
+///
+/// `file_mode` scans one edited file and builds only the engines that file needs.
+/// Every other scan builds the complete configured rule set first and fails when
+/// any rule does not compile, whether or not it covers a selected file.
 pub fn scan_regex_checked(
     config: &ResolvedConfig,
     files: &[String],
@@ -474,12 +517,17 @@ pub fn scan_regex_checked(
         if file_mode && min_files > 1 {
             continue;
         }
-        let entry = (|| -> Result<CompiledPattern<'_>, String> {
-            Ok(CompiledPattern {
+        let entry = (|| -> Result<ScopedPattern<'_>, String> {
+            let matcher = if file_mode {
+                OnceCell::new()
+            } else {
+                compile_matcher(&p.pattern, p.flags.as_deref().unwrap_or(""))?.into()
+            };
+            Ok(ScopedPattern {
                 pattern: p,
-                re: compile_matcher(&p.pattern, p.flags.as_deref().unwrap_or(""))?,
                 include: CompiledGlobs::new(p.include_globs.as_deref().unwrap_or(&[]))?,
                 exclude: CompiledGlobs::new(p.exclude_globs.as_deref().unwrap_or(&[]))?,
+                matcher,
             })
         })();
         match entry {
@@ -529,26 +577,28 @@ pub fn scan_regex_checked(
 
         for cp in &compiled {
             let p = cp.pattern;
-            if is_test_file && !p.scan_test_files.unwrap_or(false) {
+            if !cp.covers(file, is_test_file) {
                 continue;
             }
-            if !cp.include.is_empty() && !cp.include.is_match(file) {
-                continue;
-            }
-            if cp.exclude.is_match(file) {
-                continue;
-            }
+            let matcher = match cp.matcher_for(&contents) {
+                Ok(Some(matcher)) => matcher,
+                Ok(None) => continue,
+                Err(error) => {
+                    errors.push(format!("rule {}: {error}", p.id));
+                    continue;
+                }
+            };
             // Amortize the extra whole-file search over multiline inputs. Read
             // and size-limit checks above still run even if no rule can match.
-            if cp.re.should_prefilter_file(lines.len(), files.len())
-                && !cp.re.may_match_file(&contents)
+            if matcher.should_prefilter_file(lines.len(), files.len())
+                && !matcher.may_match_file(&contents)
             {
                 continue;
             }
 
             let mut per_file: Vec<LineHit> = Vec::new();
             for (i, line) in lines.iter().enumerate() {
-                let matched = match cp.re.is_match(line) {
+                let matched = match matcher.is_match(line) {
                     Ok(matched) => matched,
                     Err(error) => {
                         return Err(vec![format!(

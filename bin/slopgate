@@ -66,7 +66,7 @@ if (!bin) {
 // Resolve and validate the engine even for version queries. Report both public
 // package and selected engine identities rather than disguising a stale override.
 if (process.argv.length === 3 && ['--version', '-V'].includes(process.argv[2])) {
-  const native = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+  const native = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000, env: process.env });
   if (native.error || native.status !== 0) {
     process.stderr.write(`slopgate: selected engine version probe failed: ${native.error?.message || native.stderr}\n`);
     process.exit(2);
@@ -80,7 +80,8 @@ if (process.argv.length === 3 && ['--version', '-V'].includes(process.argv[2])) 
     process.exit(2);
   }
 }
-const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
+// Bun hands a child the environment this process started with unless it is given one.
+const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', env: process.env });
 if (result.error) {
   process.stderr.write(`slopgate: failed to execute engine (${bin}): ${result.error.message}\n`);
   process.exit(2);

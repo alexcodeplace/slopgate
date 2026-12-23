@@ -290,6 +290,7 @@ pub fn collect_violations(
             config,
             Some(&files),
             &AstGrepScanOpts {
+                applicable_rules_only: mode == Mode::File,
                 timeout_ms: Some(if tier == Tier::Fast { 5_000 } else { 60_000 }),
                 ..Default::default()
             },

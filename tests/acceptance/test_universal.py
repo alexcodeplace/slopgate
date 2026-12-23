@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -345,10 +346,7 @@ class GateAcceptance(unittest.TestCase):
                 self.assertEqual(ids, sorted(ids))
 
     def test_real_ast_rules_apply_outside_typescript_and_valid_fixture_is_clean(self) -> None:
-        if shutil.which("ast-grep") is None:
-            if REQUIRE_COMPILERS:
-                self.fail("required ast-grep test binary was not provisioned")
-            self.skipTest("ast-grep not provisioned")
+        self.require_ast_grep()
         self.write(".slopgate/rules/no-print.yml", 'id: project-no-print\nlanguage: Python\nrule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n')
         self.config('astRules="./rules"\n', native_ast=True)
         self.write("src/valid.py", "value = 1\n")
@@ -358,6 +356,55 @@ class GateAcceptance(unittest.TestCase):
         data = self.scan(1, tier="fast")
         matching = [finding for finding in data["violations"] if finding["id"] == "project-no-print"]
         self.assertEqual([(finding["file"], finding["line"]) for finding in matching], [("src/invalid.py", 1)])
+
+    def require_ast_grep(self) -> None:
+        if shutil.which("ast-grep") is None:
+            if REQUIRE_COMPILERS:
+                self.fail("required ast-grep test binary was not provisioned")
+            self.skipTest("ast-grep not provisioned")
+
+    def test_file_scan_reports_the_structural_findings_of_the_full_scan(self) -> None:
+        self.require_ast_grep()
+        scopes = {
+            "everywhere": "",
+            "package": "files:\n  - 'src/pkg/**'\n",
+            "one-star": "files: ['src/*_view.py']\n",
+            "elsewhere": "files:\n  - lib/**\n",
+            "not-tests": "ignores:\n  - '**/test_*.py'\n",
+            "braces": "files: ['src/{pkg,other}/*.py']\n",
+            "marked": "files:\n- src/other/a.py # one file\n",
+        }
+        for identifier, scope in scopes.items():
+            self.write(f".slopgate/rules/{identifier}.yml", f"id: {identifier}\nlanguage: Python\n{scope}rule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        expected = {
+            "src/a.py": {"everywhere", "not-tests"},
+            "src/pkg/a.py": {"everywhere", "package", "not-tests", "braces"},
+            "src/pkg/test_a.py": {"everywhere", "package", "braces"},
+            "src/deep/er/list_view.py": {"everywhere", "one-star", "not-tests"},
+            "src/other/a.py": {"everywhere", "not-tests", "braces", "marked"},
+        }
+        for name in expected:
+            self.write(name, "value = 1\nprint('bad')\n")
+        full = {(finding["id"], finding["file"], finding["line"]) for finding in self.scan(1, tier="fast")["violations"]}
+        self.assertEqual(full, {(identifier, name, 2) for name, identifiers in expected.items() for identifier in identifiers})
+        for name in expected:
+            with self.subTest(name=name):
+                report = re.sub(r"\x1b\[[0-9;]*m", "", self.gate("--file", name, expected=1).stderr)
+                reported = {(identifier, file, int(line)) for identifier, file, line in re.findall(r"^\[HIGH\] (\S+) (\S+):(\d+)$", report, re.MULTILINE)}
+                self.assertEqual(reported, {finding for finding in full if finding[1] == name})
+
+    def test_broken_structural_rule_fails_every_scan_it_can_affect(self) -> None:
+        self.require_ast_grep()
+        self.write(".slopgate/rules/broken.yml", "id: broken\nlanguage: Python\nfiles: ['src/pkg/**']\nrule:\n  kind: no_such_kind\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/pkg/a.py", "value = 1\n")
+        self.write("src/b.py", "value = 1\n")
+        self.assertIn("broken.yml", self.gate("--file", "src/pkg/a.py", expected=2).stderr)
+        self.gate("--file", "src/b.py", expected=0)
+        self.scan(2, tier="fast")
+        self.git("add", ".")
+        self.gate("--staged", expected=2)
 
     def test_linked_worktree_uses_its_own_root(self) -> None:
         self.add_regex()

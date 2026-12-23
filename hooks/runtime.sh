@@ -26,3 +26,67 @@ slopgate_runtime_or_warn() { # hook-name -> runtime on stdout; warns once, never
   }
   printf '%s\n' "$rt"
 }
+
+# The functions below answer the common hook call with bash builtins alone. Each one either
+# decides exactly what the JS and git path would decide, or returns 1 so the caller takes it.
+
+# Sets TARGET to tool_input.file_path. Accepts only a normalized absolute path without JSON
+# escapes in the first member of tool_input; JSON.parse has to read every other payload. Only
+# the start of the payload is searched, so the cost does not grow with the edited file.
+slopgate_payload_target() {
+  local head="${PAYLOAD:0:16384}"
+  local member='"tool_input"[[:space:]]*:[[:space:]]*\{[[:space:]]*"file_path"[[:space:]]*:[[:space:]]*"(/[^"\\]*)"'
+  [[ "$head" =~ $member ]] || return 1
+  # shellcheck disable=SC2034 # the hook that sources this file reads it
+  TARGET="${BASH_REMATCH[1]}"
+  case "$TARGET" in *//* | */./* | */../*) return 1 ;; esac
+}
+
+# Sets ROOT to the work tree that contains an absolute directory, the one
+# `git rev-parse --show-toplevel` reports, or returns 1 outside every work tree.
+slopgate_project_root() { # directory
+  local linked="" found=0
+  ROOT="$1"
+  [ -d "$ROOT" ] || return 1
+  case "$ROOT/" in */.git/*) return 1 ;; esac
+  until [ -f "$ROOT/.git" ] || { [ -e "$ROOT/.git/HEAD" ] && [ -d "$ROOT/.git/objects" ]; }; do
+    [ -L "$ROOT" ] && linked=1
+    [ -n "$ROOT" ] || { found=1; break; }
+    ROOT="${ROOT%/*}"
+  done
+  [ -n "$linked" ] || return "$found"
+  # A linked directory below the root can belong to another work tree. git resolves it.
+  ROOT="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)"
+}
+
+# Sets ENGINE to the command that runs slopgate for a hook: the packaged native binary when
+# bin/slopgate would only have passed the call on to it, otherwise bin/slopgate itself.
+# Returns 1, after the usual warning, when that needs a runtime this host does not have.
+slopgate_engine() { # hook-name package-root
+  local package="$2" platform native scope stat runtime
+  case "$OSTYPE/$HOSTTYPE" in
+    linux*/x86_64) platform=linux-x64 native=cli-linux-x64-gnu ;;
+    linux*/aarch64) platform=linux-arm64 native=cli-linux-arm64-gnu ;;
+    *) platform="" ;;
+  esac
+  ENGINE=("$package/vendor/$platform/slopgate-rs")
+  # The launcher also honours an override, stops recursion and lowers a raised priority.
+  # Field 19 of /proc/<pid>/stat is the nice value; the command name before it may hold spaces.
+  if [ -n "$platform" ] && [ -f "${ENGINE[0]}" ] && [ -x "${ENGINE[0]}" ] &&
+    [ -z "${SLOPGATE_BIN:-}${SLOPGATE_SHIM_ACTIVE:-}" ] &&
+    IFS= read -r stat 2>/dev/null <"/proc/$$/stat"; then
+    # shellcheck disable=SC2206 # numbers and one state letter, split on purpose
+    stat=(${stat##*) })
+    if [ "${stat[16]}" -ge 0 ] 2>/dev/null; then
+      export SLOPGATE_SHIM_ACTIVE=1
+      PATH="$package/node_modules/.bin:$PATH"
+      if [ -d "$package/node_modules/@ast-grep/cli" ]; then
+        scope="$(cd -P -- "$package/node_modules/@ast-grep/cli" && cd .. && pwd -P)"
+        [ -e "$scope/$native/ast-grep" ] && PATH="$scope/$native:$PATH"
+      fi
+      return 0
+    fi
+  fi
+  runtime="$(slopgate_runtime_or_warn "$1")" || return 1
+  ENGINE=("$runtime" "$package/bin/slopgate")
+}
