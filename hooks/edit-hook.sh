@@ -3,13 +3,14 @@
 # Exit 2 returns either policy findings or an incomplete check to the agent.
 # Project configuration, not this hook, owns file and language selection.
 HERE="${BASH_SOURCE[0]%/*}"
+[ -d "$HERE" ] || HERE=.
 . "$HERE/payload.sh"
 . "$HERE/runtime.sh"
 slopgate_read_payload
 # Most edits are outside every slopgate project, so that answer must not cost a process.
 if slopgate_payload_target; then
   FILE="$TARGET"
-  slopgate_project_root "${FILE%/*}" || exit 0
+  slopgate_project_root "${FILE%/*}/" || exit 0
 else
   RUNTIME="$(slopgate_runtime_or_warn edit-hook)" || exit 0
   FILE=$("$RUNTIME" -e "

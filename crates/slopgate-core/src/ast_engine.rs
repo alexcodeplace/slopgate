@@ -367,8 +367,26 @@ fn failed(message: String) -> AstGrepScanResult {
 enum RuleSource<'a> {
     /// Every rule file in the configured directories.
     Directories(&'a [String]),
-    /// YAML documents already narrowed to the scanned file.
-    Documents(&'a str),
+    /// The rule files that can apply to the scanned file.
+    Selected(&'a [(PathBuf, String)]),
+}
+
+/// Copies selected rule files to a directory of their own and returns its path. ast-grep
+/// has to find them the way it finds the configured ones: rules on its command line resolve
+/// linked paths differently and switch off its report of unused suppressions.
+fn write_rules(workspace: &Path, rules: &[(PathBuf, String)]) -> std::io::Result<String> {
+    // ast-grep skips rule files that git ignores. This marker keeps the ignore files of
+    // a work tree around the temporary directory from applying here.
+    fs::create_dir(workspace.join(".git"))?;
+    let directory = workspace.join("rules");
+    for (path, text) in rules {
+        let path = directory.join(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, text)?;
+    }
+    Ok(directory.to_string_lossy().into_owned())
 }
 
 struct ScanRun<'a> {
@@ -391,8 +409,13 @@ impl ScanRun<'_> {
         target: &str,
         temp_base: &Path,
     ) -> Option<AstGrepScanResult> {
+        // Which suppression comments are unused depends on every rule.
+        let source = fs::read_to_string(self.repo_root.join(target)).ok()?;
+        if source.contains("ast-grep-ignore") {
+            return None;
+        }
         let selection = applicable_rules::select(directories, target)?;
-        if selection.selected == 0 {
+        if selection.rules.is_empty() {
             return Some(AstGrepScanResult {
                 available: true,
                 violations: vec![],
@@ -404,10 +427,10 @@ impl ScanRun<'_> {
                 )],
             });
         }
-        let result = self.execute(RuleSource::Documents(&selection.documents), temp_base);
+        let result = self.execute(RuleSource::Selected(&selection.rules), temp_base);
         let verified = result.available
             && result.errors.is_empty()
-            && loaded_rules(&result.inspection) == Some(selection.selected);
+            && loaded_rules(&result.inspection) == Some(selection.rules.len());
         verified.then_some(result)
     }
 
@@ -419,11 +442,18 @@ impl ScanRun<'_> {
             warnings: vec![],
             inspection: vec![],
         };
-        let directories: &[String] = match rules {
-            RuleSource::Directories(directories) => directories,
-            RuleSource::Documents(_) => &[],
-        };
         let operation = with_temp_dir_in(temp_base, "slopgate-sg-", |directory| {
+            let narrowed;
+            let directories = match rules {
+                RuleSource::Directories(directories) => directories,
+                RuleSource::Selected(rules) => {
+                    narrowed = match write_rules(directory, rules) {
+                        Ok(path) => [path],
+                        Err(error) => return failed(format!("AST rules: {error}")),
+                    };
+                    &narrowed
+                }
+            };
             let sg_config = directory.join("sgconfig.yml");
             // JSON strings/arrays are valid YAML and cannot inject configuration via
             // a quote, colon or newline in the rule-directory path.
@@ -469,9 +499,6 @@ impl ScanRun<'_> {
                     "--threads".into(),
                     self.threads.to_string(),
                 ];
-                if let RuleSource::Documents(documents) = rules {
-                    args.push(format!("--inline-rules={documents}"));
-                }
                 for ignored in ["hidden", "dot", "exclude", "global", "parent", "vcs"] {
                     args.push("--no-ignore".into());
                     args.push(ignored.into());
@@ -902,7 +929,11 @@ mod tests {
             ("other/a.x", "source\n"),
             (
                 "scan",
-                &format!("printf '%s\\n' \"$*\" '=====' >> calls\n{script}\n"),
+                &format!(
+                    "rules=\"${{2%/*}}/rules\"\n\
+                     {{ echo '====='; cat \"$rules\"/0/*.yml; }} >> calls 2>/dev/null\n\
+                     {script}\n"
+                ),
             ),
         ] {
             let path = root.join(path);
@@ -937,15 +968,29 @@ mod tests {
         );
         let (got, calls) = scan_one(&dir, &config, "src/a.x");
         assert!(got.available && got.errors.is_empty(), "{got:?}");
-        assert_eq!(calls.matches("=====").count(), 1, "{calls}");
-        assert!(calls.contains("--inline-rules=id: near"), "{calls}");
-        assert!(!calls.contains("id: far"), "{calls}");
+        assert_eq!(calls, "=====\nid: near\nfiles: ['src/**']\n");
 
         // The same request for the whole project still loads the directories.
         fs::remove_file(dir.path().join("calls")).unwrap();
         run_ast_grep_scan(&config, Some(&["src/a.x".into()]), &Default::default());
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-        assert!(!calls.contains("--inline-rules"), "{calls}");
+        assert_eq!(calls, "=====\n");
+    }
+
+    /// A rule that cannot apply still decides whether a suppression counts as unused.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_suppressions_is_scanned_with_every_rule() {
+        let (dir, config) = narrowing_fixture(
+            "echo 'sg: summary|rule: effectiveRuleCount=2,skippedRuleCount=0' >&2; echo '[]'",
+        );
+        for file in ["src/a.x", "other/a.x"] {
+            fs::write(dir.path().join(file), "// ast-grep-ignore: far\n").unwrap();
+            let (got, calls) = scan_one(&dir, &config, file);
+            assert!(got.available && got.errors.is_empty(), "{got:?}");
+            assert_eq!(calls, "=====\n", "{file}");
+            fs::remove_file(dir.path().join("calls")).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -964,9 +1009,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unverified_narrowed_scan_is_repeated_with_every_rule() {
-        let complete = "case \"$*\" in *--inline-rules*) ;; *) \
+        let complete = "[ -d \"$rules\" ] || { \
              echo 'sg: summary|rule: effectiveRuleCount=2,skippedRuleCount=0' >&2; echo '[]'; \
-             exit 0 ;; esac";
+             exit 0; }";
         for narrowed in [
             "echo 'sg: summary|rule: effectiveRuleCount=0,skippedRuleCount=0' >&2; echo '[]'",
             "echo '[]'",

@@ -31,31 +31,35 @@ slopgate_runtime_or_warn() { # hook-name -> runtime on stdout; warns once, never
 # decides exactly what the JS and git path would decide, or returns 1 so the caller takes it.
 
 # Sets TARGET to tool_input.file_path. Accepts only a normalized absolute path without JSON
-# escapes in the first member of tool_input; JSON.parse has to read every other payload. Only
-# the start of the payload is searched, so the cost does not grow with the edited file.
+# escapes in the first member of a top-level tool_input; JSON.parse has to read every other
+# payload. Only its start is searched, so the cost does not grow with the edited file.
 slopgate_payload_target() {
-  local head="${PAYLOAD:0:16384}"
+  # Bytes are enough here, and matching them is twice as fast as matching characters.
+  local LC_ALL=C
+  local head="${PAYLOAD:0:4096}"
+  # Steps over flat objects before tool_input whose strings hold neither braces nor escapes.
+  local before='^[[:space:]]*\{[^{}]*(\{[^{}"\\]*("[^{}"\\]*"[^{}"\\]*)*\}[^{}]*)*'
   local member='"tool_input"[[:space:]]*:[[:space:]]*\{[[:space:]]*"file_path"[[:space:]]*:[[:space:]]*"(/[^"\\]*)"'
-  [[ "$head" =~ $member ]] || return 1
+  [[ "$head" =~ $before$member ]] || return 1
   # shellcheck disable=SC2034 # the hook that sources this file reads it
-  TARGET="${BASH_REMATCH[1]}"
+  TARGET="${BASH_REMATCH[3]}"
   case "$TARGET" in *//* | */./* | */../*) return 1 ;; esac
 }
 
-# Sets ROOT to the work tree that contains an absolute directory, the one
-# `git rev-parse --show-toplevel` reports, or returns 1 outside every work tree.
+# Sets ROOT to the work tree of an absolute directory, as `git rev-parse --show-toplevel`
+# reports it. Returns 1 when there is none, and also when no parent directory has a slopgate
+# configuration: git can only name one of them, so its answer would change nothing.
+# shellcheck disable=SC2034 # the hook that sources this file reads ROOT
 slopgate_project_root() { # directory
-  local linked="" found=0
-  ROOT="$1"
-  [ -d "$ROOT" ] || return 1
-  case "$ROOT/" in */.git/*) return 1 ;; esac
-  until [ -f "$ROOT/.git" ] || { [ -e "$ROOT/.git/HEAD" ] && [ -d "$ROOT/.git/objects" ]; }; do
-    [ -L "$ROOT" ] && linked=1
-    [ -n "$ROOT" ] || { found=1; break; }
-    ROOT="${ROOT%/*}"
-  done
-  [ -n "$linked" ] || return "$found"
-  # A linked directory below the root can belong to another work tree. git resolves it.
+  local dir="${1%/}"
+  [ -d "$dir/" ] || return 1
+  # A linked directory or these variables can lead to a work tree that is not a parent.
+  if [ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}" ]; then
+    until [ -L "$dir" ] || [ -f "$dir/.slopgate/config.toml" ]; do
+      [ -n "$dir" ] || return 1
+      dir="${dir%/*}"
+    done
+  fi
   ROOT="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)"
 }
 

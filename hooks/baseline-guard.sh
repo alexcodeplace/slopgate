@@ -5,6 +5,7 @@
 # runtime start (measured: ~67ms runtime boot -> ~5ms). Payload with the literal falls
 # through to the real guard, verdict semantics unchanged.
 HERE="${BASH_SOURCE[0]%/*}"
+[ -d "$HERE" ] || HERE=.
 . "$HERE/payload.sh"
 slopgate_read_payload
 case "$PAYLOAD" in

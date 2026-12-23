@@ -216,6 +216,56 @@ fn compile_necessary_clauses(body: &str, casei: bool) -> Vec<NecessaryClause> {
         .collect()
 }
 
+/// The proof for an expression that the `regex` crate may match. It is read off
+/// fancy-regex's parse, so it counts only where both parsers read the expression alike.
+fn compile_linear_clauses(body: &str, casei: bool) -> Vec<NecessaryClause> {
+    if parsers_agree(body) {
+        compile_necessary_clauses(body, casei)
+    } else {
+        vec![]
+    }
+}
+
+/// The parsers scope inline flags differently, and only the `regex` crate accepts a count
+/// that contains spaces or follows another quantifier. A character class cannot hold either.
+fn parsers_agree(body: &str) -> bool {
+    let mut class_start = None;
+    for (at, character) in body.char_indices() {
+        if is_escaped(body, at) {
+            continue;
+        }
+        let rest = &body[at + character.len_utf8()..];
+        match (class_start, character) {
+            // A bracket right behind the opening one is an ordinary character.
+            (Some(start), ']') if at > start => class_start = None,
+            (Some(_), _) => {}
+            (None, '[') => class_start = Some(at + 1 + usize::from(rest.starts_with('^'))),
+            (None, '(') if sets_flags(rest) => return false,
+            (None, '{') if !is_single_count(&body[..at], rest) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn sets_flags(group: &str) -> bool {
+    matches!(group.as_bytes(), [b'?', flag, ..]
+        if *flag == b'-' || (flag.is_ascii_alphabetic() && *flag != b'P'))
+}
+
+fn is_single_count(before: &str, after: &str) -> bool {
+    let is_count = |count: &str| {
+        count.starts_with(|first: char| first.is_ascii_digit())
+            && count
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b',')
+    };
+    !before.ends_with(['*', '+', '?', '}'])
+        && after
+            .split_once('}')
+            .is_some_and(|(count, _)| is_count(count))
+}
+
 fn compile_matcher(pattern: &str, flags: &str) -> Result<Matcher, String> {
     let body = normalized_pattern(pattern, flags)?;
     let mut linear = regex::RegexBuilder::new(&body);
@@ -248,7 +298,7 @@ impl Matcher {
                 casei,
                 necessary,
                 ..
-            } => necessary.get_or_init(|| compile_necessary_clauses(body, *casei)),
+            } => necessary.get_or_init(|| compile_linear_clauses(body, *casei)),
             Self::Compatibility { necessary, .. } => necessary,
         };
         necessary.iter().all(|clause| clause.is_match(contents))
@@ -320,7 +370,7 @@ impl ScopedPattern<'_> {
             return Ok(Some(matcher));
         }
         let body = normalized_pattern(&self.pattern.pattern, self.flags())?;
-        let necessary = compile_necessary_clauses(&body, self.flags().contains('i'));
+        let necessary = compile_linear_clauses(&body, self.flags().contains('i'));
         if !necessary.iter().all(|clause| clause.is_match(contents)) {
             return Ok(None);
         }

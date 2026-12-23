@@ -3,6 +3,7 @@
 # not blocked. Exit 2 would block it, and is the engine's code for a check that could not
 # finish (a missing compiler, a bad config), which says nothing about the commit itself.
 HERE="${BASH_SOURCE[0]%/*}"
+[ -d "$HERE" ] || HERE=.
 . "$HERE/payload.sh"
 slopgate_read_payload
 # A git commit carries both words in this order, and only a slopgate project is checked, so no

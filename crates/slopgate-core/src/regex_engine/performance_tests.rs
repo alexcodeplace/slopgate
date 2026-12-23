@@ -384,6 +384,69 @@ fn alternation_prefilter_never_rejects_a_matching_line() {
     }
 }
 
+/// The proof comes from another parser than the matching engine, so every combination
+/// of constructs that the two could read differently has to keep its matches.
+#[test]
+fn a_proof_never_contradicts_the_engine_that_matches() {
+    let parts = [
+        "foo", "(bar", "(?:foo", ")", "|", "+", "?", "{2}", "{0,1}", "{ 2 }", "(?i)", "(?-i)",
+        "(?x) ", "\\{", "[{]",
+    ];
+    let texts = [
+        "",
+        "foo",
+        "bar",
+        "FOO",
+        "fooBAR",
+        "foobar",
+        "foofoo",
+        "foobarfoo",
+        "barbarbar",
+        "BARfoo",
+        "foo foo",
+        "fo",
+        "ba",
+        "{",
+        "foo{",
+    ];
+    let mut proven = 0;
+    let mut check = |pattern: &str| {
+        let Ok(matcher) = compile_matcher(pattern, "") else {
+            return;
+        };
+        proven += usize::from(!matcher.may_match_file("unrelated"));
+        for text in texts {
+            if let Ok(true) = matcher.is_match(text) {
+                assert!(matcher.may_match_file(text), "{pattern} rejects {text:?}");
+            }
+        }
+    };
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                check(&format!("{a}{b}{c}"));
+                check(&format!("{a}{b}{c})foo"));
+            }
+        }
+    }
+    for pattern in [
+        "(?i)(foo(?-i)Bar)foo",
+        "((?x) f o o )bar",
+        "(?:foo){2}{0}",
+        "(?:(?:foobar){1}{0}x|baz)",
+        "[]{]foo{2}{3}",
+    ] {
+        check(pattern);
+        assert!(!parsers_agree(pattern), "{pattern}");
+    }
+    assert!(proven > 100, "only {proven} expressions carried a proof");
+    let shipped = every_shipped_pattern();
+    let read_alike = shipped
+        .iter()
+        .filter(|rule| parsers_agree(&normalized_pattern(&rule.pattern, "").unwrap()));
+    assert_eq!(read_alike.count(), shipped.len());
+}
+
 #[test]
 fn overwide_or_partly_unproven_alternations_carry_no_proof() {
     let wide: Vec<String> = (0..=MAX_CLAUSE_ALTERNATIVES)

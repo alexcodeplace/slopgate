@@ -83,8 +83,14 @@ SITE="$SANDBOX/site"; PLAIN="$SANDBOX/plain"; LOOSE="$SANDBOX/loose"; OTHER="$SA
 mkdir -p "$SITE/src" "$SITE/.slopgate/fixtures" "$PLAIN/src" "$LOOSE" "$OTHER/src" "$SITE/tree/src" "$SITE/tree/.slopgate"
 for repo in "$SITE" "$PLAIN" "$OTHER"; do env -u GIT_DIR -u GIT_WORK_TREE git -C "$repo" init -q; done
 mkdir -p "$OTHER/.slopgate"; : > "$OTHER/.slopgate/config.toml"; : > "$SITE/.slopgate/config.toml"
-: > "$SITE/tree/.slopgate/config.toml"; echo "gitdir: elsewhere" > "$SITE/tree/.git"
-ln -s "$OTHER/src" "$SITE/linked"
+mkdir -p "$SITE/.git/worktrees/tree"; echo "ref: refs/heads/tree" > "$SITE/.git/worktrees/tree/HEAD"
+echo ../.. > "$SITE/.git/worktrees/tree/commondir"; echo "gitdir: $SITE/.git/worktrees/tree" > "$SITE/tree/.git"
+: > "$SITE/tree/.slopgate/config.toml"; ln -s "$OTHER/src" "$SITE/linked"
+# A repository without a configuration inside a gated one, configurations below the root of
+# their repository with and without an unusable .git, and a work tree stored below .git.
+mkdir -p "$SITE/vendored/src" "$SITE/part/src" "$SITE/broken/src" "$SITE/broken/.git" "$SITE/.git/trees/one/src"
+for part in part broken .git/trees/one; do mkdir "$SITE/$part/.slopgate"; : > "$SITE/$part/.slopgate/config.toml"; done
+for repo in "$SITE/vendored" "$SITE/.git/trees/one"; do env -u GIT_DIR -u GIT_WORK_TREE git -C "$repo" init -q; done
 
 run_edit() { # payload -> OUT, RC, and the recorded engine calls
   : > "$CALLS"
@@ -119,11 +125,46 @@ edit_chk 2 "$SITE" "an escaped path is decoded"              "$(edit_payload "${
 edit_chk 2 "$SITE" "a path that is not the first member"     "{\"tool_input\":{\"old_string\":\"\\\"file_path\\\":\\\"/x\\\"\",\"file_path\":\"$SITE/src/a.x\"}}"
 edit_chk 2 "$SITE" "a path with parent segments"             "$(edit_payload "$SITE/src/../src/a.x")"
 edit_chk 2 "$OTHER" "a linked directory resolves like git"   "$(edit_payload "$SITE/linked/a.x")"
+edit_chk 0 "" "a nested repository without a config is skipped" "$(edit_payload "$SITE/vendored/src/a.x")"
+edit_chk 2 "$SITE" "the config at the root is the one used"  "$(edit_payload "$SITE/part/src/a.x")"
+edit_chk 2 "$SITE" "an unusable .git does not hide the root" "$(edit_payload "$SITE/broken/src/a.x")"
+edit_chk 2 "$SITE/.git/trees/one" "a work tree below .git is checked" "$(edit_payload "$SITE/.git/trees/one/src/a.x")"
+edit_chk 2 "$SITE" "a nested tool_input is not the edited file" "{\"tool_response\":{\"tool_input\":{\"file_path\":\"$PLAIN/src/a.x\"}},\"tool_input\":{\"file_path\":\"$SITE/src/a.x\"}}"
+edit_chk 2 "$SITE" "a brace in a string does not end an object" "{\"a\":{\"b\":\"}\",\"tool_input\":{\"file_path\":\"$PLAIN/src/a.x\"}},\"tool_input\":{\"file_path\":\"$SITE/src/a.x\"}}"
+edit_chk 2 "$SITE" "an object before tool_input is stepped over" "{\"effort\":{\"level\":\"high\"},\"tool_input\":{\"file_path\":\"$SITE/src/a.x\"}}"
 big=$(head -c 600000 /dev/zero | tr '\0' 'x')
 edit_chk 2 "$SITE" "a 600 KB payload is read completely"     "{\"tool_input\":{\"file_path\":\"$SITE/src/a.x\",\"content\":\"$big\"}}"
 export ENGINE_RC=2
 edit_chk 2 "$SITE" "an unfinished check goes back to the agent" "$(edit_payload "$SITE/src/a.x")"
+
+# git takes the repository from these variables, wherever the edited file is.
+: > "$CALLS"
+printf '%s' "$(edit_payload "$LOOSE/a.x")" |
+  GIT_DIR="$SITE/.git" GIT_WORK_TREE="$SITE" bash "$PKG/hooks/edit-hook.sh" >/dev/null 2>&1; RC=$?
+if [ "$RC" -eq 2 ] && grep -q -- "--config $SITE/.slopgate/config.toml\$" "$CALLS"; then
+  echo "PASS ($RC) a repository named by the environment is used"; pass=$((pass+1))
+else echo "FAIL (rc=$RC) a repository named by the environment is ignored: $(cat "$CALLS")"; fail=$((fail+1)); fi
+: > "$CALLS"
+printf '%s' "$(edit_payload "$SITE/src/a.x")" |
+  (cd "$PKG/hooks" && env -u GIT_DIR -u GIT_WORK_TREE bash edit-hook.sh >/dev/null 2>&1); RC=$?
+if [ "$RC" -eq 2 ] && [ -s "$CALLS" ]; then
+  echo "PASS ($RC) a hook started from its own directory finds its helpers"; pass=$((pass+1))
+else echo "FAIL (rc=$RC) a hook started from its own directory does nothing"; fail=$((fail+1)); fi
 unset ENGINE_RC
+
+# Every directory of these layouts gets the configuration that git's answer leads to.
+wrong=$(
+  unset GIT_DIR GIT_WORK_TREE; . "$PKG/hooks/runtime.sh"
+  { find "$SITE" "$PLAIN" "$LOOSE" "$OTHER" -type d; echo "$SITE/linked"; } | grep -v '/objects/\|/refs/' |
+    while IFS= read -r dir; do
+      expected="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)/.slopgate/config.toml"
+      [ -f "$expected" ] || expected=none
+      ROOT=""; slopgate_project_root "$dir" && [ -f "$ROOT/.slopgate/config.toml" ] || ROOT=""
+      found="${ROOT:+$ROOT/.slopgate/config.toml}"
+      [ "${found:-none}" = "$expected" ] || echo "$dir: ${found:-none}, not $expected"
+    done)
+if [ -z "$wrong" ]; then echo "PASS (0) every directory leads to the project git names"; pass=$((pass+1))
+else echo "FAIL project detection differs from git: $wrong"; fail=$((fail+1)); fi
 
 # The launcher path is the reference: an override always goes through it.
 run_edit "$(edit_payload "$SITE/src/a.x")"; direct=$(cat "$CALLS")
@@ -143,7 +184,7 @@ else echo "FAIL recursion guard (rc=$RC): $OUT"; fail=$((fail+1)); fi
 if [ "${host%%-*}" = linux ]; then
   : > "$CALLS"
   printf '%s' "$(edit_payload "$SITE/src/a.x")" |
-    env -i HOME="$SANDBOX" CALLS="$CALLS" PATH=/nonexistent SLOPGATE_SYSTEM_RUNTIME= /bin/bash "$PKG/hooks/edit-hook.sh" >/dev/null 2>&1
+    env -i HOME="$SANDBOX" CALLS="$CALLS" PATH="$(git --exec-path)" SLOPGATE_SYSTEM_RUNTIME= /bin/bash "$PKG/hooks/edit-hook.sh" >/dev/null 2>&1
   if [ "$(grep -c '^args:' "$CALLS")" -eq 1 ]; then echo "PASS (0) a host without a runtime still checks edits"; pass=$((pass+1));
   else echo "FAIL a host without a runtime skips edits"; fail=$((fail+1)); fi
 fi
@@ -162,6 +203,8 @@ commit_chk 1 "$SITE/src" "a commit from a subdirectory is checked"    'git add a
 commit_chk 0 "$SITE"     "a command that only mentions a commit"      'git log --grep commit'
 commit_chk 0 "$PLAIN"    "a commit in a repository without a config"  'git commit -m x'
 commit_chk 0 "$LOOSE"    "a commit outside git"                       'git commit -m x'
+commit_chk 1 "$SITE/.git/trees/one" "a commit in a work tree below .git" 'git commit -m x'
+commit_chk 0 "$SITE/vendored" "a commit in a nested repository"       'git commit -m x'
 
 echo "== session-start (0, records model, no crash) =="
 chk session-start.sh 0 "session-start records model"     '{"model":"opus","session_id":"s1","cwd":"'"$PWD"'"}'

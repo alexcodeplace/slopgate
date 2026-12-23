@@ -8,28 +8,37 @@
 
 use crate::glob::StarGlob;
 use std::fs;
+use std::iter::Peekable;
+use std::path::{Path, PathBuf};
+use std::str::Lines;
 use walkdir::WalkDir;
 
-/// The rules travel as one process argument: Linux allows 128 KiB for it, Windows
-/// about 32 K characters for the whole command line.
-const MAX_RULE_TEXT: usize = if cfg!(windows) { 8 * 1024 } else { 96 * 1024 };
+/// What YAML accepts between two tokens on a line. Other white space is text.
+const BLANK: [char; 2] = [' ', '\t'];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
-    /// The selected rules as a stream of YAML documents.
-    pub documents: String,
-    pub selected: usize,
+    /// The selected rule files with their unchanged text. Each path is distinct and keeps
+    /// the file's own name, which ast-grep gives to a rule without an identifier.
+    pub rules: Vec<(PathBuf, String)>,
     pub configured: usize,
 }
 
 /// `None` when the complete rule directories have to be loaded instead.
 pub(super) fn select(directories: &[String], target: &str) -> Option<Selection> {
+    // Only a normalized path is sure to be compared the way ast-grep compares it.
+    if target.contains('\\')
+        || target
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
     let mut selection = Selection {
-        documents: String::new(),
-        selected: 0,
+        rules: Vec::new(),
         configured: 0,
     };
-    for directory in directories {
+    for (index, directory) in directories.iter().enumerate() {
         for entry in WalkDir::new(directory).sort_by_file_name() {
             let entry = entry.ok()?;
             if entry.depth() == 0 {
@@ -47,21 +56,11 @@ pub(super) fn select(directories: &[String], target: &str) -> Option<Selection> 
                 continue;
             }
             let text = fs::read_to_string(entry.path()).ok()?;
-            let rule = single_document(&text)?;
             selection.configured += 1;
-            if !may_apply(rule, target) {
-                continue;
-            }
-            selection.selected += 1;
-            if selection.selected > 1 {
-                selection.documents.push_str("---\n");
-            }
-            selection.documents.push_str(rule);
-            if !rule.ends_with('\n') {
-                selection.documents.push('\n');
-            }
-            if selection.documents.len() > MAX_RULE_TEXT {
-                return None;
+            if may_apply(single_document(&text)?, target) {
+                let name = entry.path().strip_prefix(directory).ok()?;
+                let path = Path::new(&index.to_string()).join(name);
+                selection.rules.push((path, text));
             }
         }
     }
@@ -71,7 +70,9 @@ pub(super) fn select(directories: &[String], target: &str) -> Option<Selection> 
 /// The file's only YAML document, without its start marker.
 fn single_document(text: &str) -> Option<&str> {
     let body = text.strip_prefix("---\n").unwrap_or(text);
-    let plain = !body.contains(['\0', '\u{feff}'])
+    // YAML also ends a line at some characters that `lines` keeps inside one.
+    let plain = !body.contains(['\0', '\u{feff}', '\u{85}', '\u{2028}', '\u{2029}'])
+        && !body.replace("\r\n", "\n").contains('\r')
         && !body.lines().any(|line| {
             line.starts_with("---") || line.starts_with("...") || line.starts_with('%')
         });
@@ -82,12 +83,13 @@ fn may_apply(rule: &str, target: &str) -> bool {
     // ast-grep lets one star cross separators and other glob tools do not. Read it
     // the wide way to keep a rule and the narrow way to drop one, so neither
     // reading can lose a rule that would have run.
-    let ignored = listed(rule, "ignores").is_some_and(|globs| {
+    let lists = path_lists(rule);
+    let ignored = lists.ignores.is_some_and(|globs| {
         globs
             .iter()
             .any(|glob| is_plain(glob) && StarGlob::new(glob).is_match(target))
     });
-    let included = listed(rule, "files").is_none_or(|globs| {
+    let included = lists.files.is_none_or(|globs| {
         globs.is_empty()
             || globs
                 .iter()
@@ -96,42 +98,59 @@ fn may_apply(rule: &str, target: &str) -> bool {
     included && !ignored
 }
 
-/// Globs whose meaning does not depend on the tool: ordinary path characters,
-/// single stars, and double stars that stand for whole path components.
+/// Globs whose meaning does not depend on the tool: ordinary path components, single
+/// stars, and double stars that stand for whole components.
 fn is_plain(glob: &str) -> bool {
-    glob.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"_-./@+*".contains(&byte))
-        && glob
-            .split('/')
-            .all(|component| component == "**" || !component.contains("**"))
+    glob.split('/').all(|component| match component {
+        "" | "." | ".." => false,
+        "**" => true,
+        _ => {
+            !component.contains("**")
+                && component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.@+*".contains(&byte))
+        }
+    })
 }
 
-/// The strings of a top-level list, or `None` when the key is absent or is written
-/// in a way this reader does not recognize.
-fn listed<'a>(rule: &'a str, key: &str) -> Option<Vec<&'a str>> {
-    let lines: Vec<&str> = rule.lines().collect();
-    // A bracket at column zero closes or opens an inline collection that spans lines,
-    // and then a line that looks like a top-level key may be inside it.
-    if lines
-        .iter()
-        .any(|line| line.starts_with(['{', '}', '[', ']']))
-    {
-        return None;
+/// A rule's top-level path lists. `None` means absent, or not certain.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PathLists<'a> {
+    files: Option<Vec<&'a str>>,
+    ignores: Option<Vec<&'a str>>,
+}
+
+/// Text at column zero is a top-level key unless a quote or a bracket from an earlier
+/// line is still open, so reading ends at the first line that might leave one open.
+fn path_lists(rule: &str) -> PathLists<'_> {
+    let mut lists = PathLists::default();
+    let mut lines = rule.lines().peekable();
+    while let Some(line) = lines.next() {
+        let certain = match line.split_once(':') {
+            Some(("files", value)) => {
+                list(value, &mut lines).map(|globs| lists.files = Some(globs))
+            }
+            Some(("ignores", value)) => {
+                list(value, &mut lines).map(|globs| lists.ignores = Some(globs))
+            }
+            _ => closed_line(line, &mut lines),
+        };
+        if certain.is_none() {
+            break;
+        }
     }
-    let mut keys = lines.iter().enumerate().filter_map(|(index, line)| {
-        let value = line.strip_prefix(key)?.strip_prefix(':')?;
-        Some((index, value))
-    });
-    let (index, value) = keys.next()?;
-    if keys.next().is_some() || !(value.is_empty() || value.starts_with([' ', '\t'])) {
-        return None;
-    }
-    if let Some(flow) = value.trim_start().strip_prefix('[') {
+    lists
+}
+
+/// The strings of the list that starts behind a top-level key.
+fn list<'a>(value: &'a str, lines: &mut Peekable<Lines<'a>>) -> Option<Vec<&'a str>> {
+    if let Some(flow) = value.trim_start_matches(BLANK).strip_prefix('[') {
         let (inside, rest) = flow.split_once(']')?;
-        if !ends_value(rest) {
+        // A comment inside the list would hide that the list goes on.
+        if !value.starts_with(BLANK) || !ends_value(rest) || inside.contains('#') {
             return None;
         }
-        let inside = inside.trim();
+        let inside = inside.trim_matches(BLANK);
         let inside = inside.strip_suffix(',').unwrap_or(inside);
         if inside.is_empty() {
             return Some(vec![]);
@@ -142,44 +161,104 @@ fn listed<'a>(rule: &'a str, key: &str) -> Option<Vec<&'a str>> {
         return None;
     }
     let mut strings = Vec::new();
-    for line in &lines[index + 1..] {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
+    let mut indentation = None;
+    while let Some(line) = lines.peek() {
+        let text = line.trim_start_matches(' ');
         if let Some(item) = text.strip_prefix("- ") {
+            // A deeper dash continues the string above it instead of adding an item.
+            let column = line.len() - text.len();
+            if *indentation.get_or_insert(column) != column {
+                return None;
+            }
             strings.push(string(item)?);
-        } else if line.starts_with([' ', '\t', '-']) {
-            return None;
-        } else {
+        } else if !text.is_empty() && !text.starts_with('#') {
+            // Only an unindented key ends the list.
+            if line.starts_with([' ', '\t', '-']) {
+                return None;
+            }
             break;
         }
+        lines.next();
     }
-    Some(strings)
+    // Without items, the next line may be the value of this key.
+    (!strings.is_empty()).then_some(strings)
+}
+
+/// Steps over a line that does not start a path list. `None` when a quote or a bracket
+/// on it may still be open where the line ends.
+fn closed_line(line: &str, lines: &mut Peekable<Lines<'_>>) -> Option<()> {
+    let mut value = line.trim_start_matches(' ');
+    let mut parent = line.len() - value.len();
+    while let Some(item) = value.strip_prefix("- ") {
+        parent = line.len() - value.len();
+        value = item.trim_start_matches(' ');
+    }
+    if let Some((key, text)) = value.split_once(':') {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || b"_-".contains(&byte);
+        if key.bytes().all(is_word) && (text.is_empty() || text.starts_with(BLANK)) {
+            parent = line.len() - value.len();
+            value = text.trim_start_matches(BLANK);
+        }
+    }
+    let closed = match value.chars().next() {
+        None | Some('#') => true,
+        Some('"' | '\'') => ends_value(quoted(value)?.1),
+        // The text of a block string is indented deeper than what holds the string.
+        Some('|' | '>') => {
+            let is_text = |line: &&str| {
+                let text = line.trim_start_matches(' ');
+                text.is_empty() || line.len() - text.len() > parent
+            };
+            while lines.next_if(is_text).is_some() {}
+            true
+        }
+        // In an unquoted string, quotes and brackets are ordinary characters.
+        Some(first) => {
+            let nested_key = value.contains(": ") || value.contains(":\t") || value.ends_with(':');
+            !"-?:,[]{}&*!%@`\t".contains(first) && !nested_key
+        }
+    };
+    closed.then_some(())
 }
 
 /// A one-line YAML string without escapes.
 fn string(text: &str) -> Option<&str> {
-    let text = text.trim();
-    for quote in ['\'', '"'] {
-        if let Some(quoted) = text.strip_prefix(quote) {
-            let (value, rest) = quoted.split_once(quote)?;
-            return (ends_value(rest) && !value.contains('\\')).then_some(value);
+    let text = text.trim_matches(BLANK);
+    if text.starts_with(['"', '\'']) {
+        let (value, rest) = quoted(text)?;
+        return (ends_value(rest) && !value.contains(['\\', '\''])).then_some(value);
+    }
+    let (value, rest) = text.split_at(text.find(BLANK).unwrap_or(text.len()));
+    // An unquoted value that starts with a star or another indicator is not a string.
+    let starts_plainly = value.starts_with(|first: char| {
+        first.is_ascii_alphanumeric() || matches!(first, '_' | '.' | '/')
+    });
+    (starts_plainly && !value.ends_with(':') && ends_value(rest)).then_some(value)
+}
+
+/// Splits a quoted string that closes on this line from the text behind it.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let quote = text.chars().next()?;
+    let body = &text[quote.len_utf8()..];
+    let mut characters = body.char_indices().peekable();
+    while let Some((at, character)) = characters.next() {
+        if quote == '"' && character == '\\' {
+            characters.next();
+        } else if character == quote {
+            // Two single quotes stand for one inside the string.
+            let doubled = quote == '\'' && characters.next_if(|(_, next)| *next == quote).is_some();
+            if !doubled {
+                return Some((&body[..at], &body[at + 1..]));
+            }
         }
     }
-    let end = text.find([' ', '\t']).unwrap_or(text.len());
-    let (value, rest) = text.split_at(end);
-    // An unquoted value that starts with a star or another indicator is not a string.
-    let starts_plainly = value
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"_./".contains(&byte));
-    (starts_plainly && ends_value(rest)).then_some(value)
+    None
 }
 
 /// Nothing but an optional comment follows a complete value.
 fn ends_value(rest: &str) -> bool {
-    rest.trim().is_empty() || (rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#'))
+    let text = rest.trim_start_matches(BLANK);
+    text.is_empty() || (text.starts_with('#') && rest.starts_with(BLANK))
 }
 
 #[cfg(test)]
@@ -206,9 +285,11 @@ mod tests {
             ("id: r\nrule: {}", None),
             ("  files: ['a']", None),
             ("filesystem: ['a']", None),
+            ("files:['a']", None),
             ("files: 'a'", None),
             ("files: *shared", None),
             ("files: ['a',\n  'b']", None),
+            ("files: ['a' # see [1]\n  , 'b']", None),
             ("files: ['a[1]']", None),
             ("files:\n  - **/*.x", None),
             ("files:\n  - glob: 'a'\n    caseInsensitive: true", None),
@@ -216,12 +297,46 @@ mod tests {
             ("files:\n  - \"a\\x2a\"", None),
             ("files:\n  - 'a\n    b'", None),
             ("files:\n  - a\n    b", None),
+            ("files:\n  - a\n    - b", None),
             ("files:\n- 'a'\n-\n  'b'", None),
-            ("files: ['a']\nfiles: ['b']", None),
-            ("metadata: {\nfiles: ['a']\n}", None),
+            ("files:\n  - a:\n  - b", None),
+            ("files:\nid: r", None),
+            ("files:\n|\n  - a\n", None),
             ("{ id: r, files: ['a'] }", None),
         ] {
-            assert_eq!(listed(rule, "files"), expected, "{rule:?}");
+            assert_eq!(path_lists(rule).files, expected, "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn finds_path_lists_behind_other_keys_only_when_nothing_is_left_open() {
+        for (before, found) in [
+            ("id: r # one\nseverity: error\n\n# note\n", true),
+            ("message: Don't use [this] {here}\n", true),
+            ("message: 'It''s: \"open'\nnote: \"a \\\" b\" # c\n", true),
+            ("message: spans\n  two lines\n", true),
+            ("note: |\n  {\"text\": [\n\n  'open\nmessage: m\n", true),
+            (
+                "rule:\n  any:\n    - pattern: 'a {'\n    - pattern: >-\n        \"b\n      kind: c\n",
+                true,
+            ),
+            ("rule:\n  pattern: |\n    a\n  regex: 'open\n", false),
+            ("rule:\n  - - pattern: |\n        a\n    - 'open\n", false),
+            ("message: \"Scope it:\n", false),
+            ("message: 'It''s\n", false),
+            ("message: \"a\\\"\n", false),
+            ("metadata: { why: x,\n", false),
+            ("metadata: [\n", false),
+            ("other key: 'open\n", false),
+            ("? 'open\n", false),
+            ("message: !tag 'open\n", false),
+            ("message: &anchor 'open\n", false),
+            ("rule:\n\t'open\n", false),
+            ("'id': 'open\n", false),
+        ] {
+            let rule = format!("{before}files: ['lib/**']\n");
+            let expected = found.then(|| vec!["lib/**"]);
+            assert_eq!(path_lists(&rule).files, expected, "{rule:?}");
         }
     }
 
@@ -238,6 +353,10 @@ mod tests {
             ("files: ['lib/**', 'src/a***.x']", "src/a.x", true),
             ("files: ['lib/a b']", "src/a.x", true),
             ("files: []", "src/a.x", true),
+            // ast-grep may normalize these before it compares them.
+            ("files: ['**/']", "src/a.x", true),
+            ("files: ['./lib/**']", "src/a.x", true),
+            ("files: ['lib//**']", "src/a.x", true),
             ("ignores: ['src/**']", "src/a.x", false),
             ("ignores: ['src/*.x']", "src/a.x", false),
             // A tool whose star stops at separators would still scan this file.
@@ -245,8 +364,9 @@ mod tests {
             ("ignores: ['src/{a,b}.x']", "src/a.x", true),
             ("ignores: ['src/a**/b.x']", "src/ab/b.x", true),
             ("ignores: *shared", "src/a.x", true),
+            ("ignores:\n  - src/**\u{a0}\n", "src/a.x", true),
             (
-                "files: ['src/**']\nignores: ['**/*.test.*']",
+                "files: ['src/**']\nrule:\n  pattern: 'a'\nignores: ['**/*.test.*']",
                 "src/a.test.x",
                 false,
             ),
@@ -272,33 +392,43 @@ mod tests {
     }
 
     #[test]
-    fn selects_documents_in_a_stable_order_and_counts_every_rule() {
-        let (_keep, directories) = rules(&[
+    fn selects_unchanged_rule_files_and_counts_every_rule() {
+        let (_keep, mut directories) = rules(&[
             ("b.yml", "---\nid: b\nfiles: ['src/**']\n"),
-            ("nested/c.yaml", "id: c"),
+            ("nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
             ("a.yml", "id: a\nfiles: ['lib/**']\n"),
             ("README.md", "not a rule"),
         ]);
+        let (_keep, more) = rules(&[("b.yml", "severity: error\n")]);
+        directories.extend(more);
+        let selected = |path: &str, text: &str| (PathBuf::from(path), text.to_string());
         assert_eq!(
             select(&directories, "src/a.x"),
             Some(Selection {
-                documents: "id: b\nfiles: ['src/**']\n---\nid: c\n".into(),
-                selected: 2,
-                configured: 3,
+                rules: vec![
+                    selected("0/b.yml", "---\nid: b\nfiles: ['src/**']\n"),
+                    selected("0/nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
+                    selected("1/b.yml", "severity: error\n"),
+                ],
+                configured: 4,
             })
         );
+        for target in ["/src/a.x", "./src/a.x", "src/../src/a.x", "src\\a.x"] {
+            assert_eq!(select(&directories, target), None, "{target}");
+        }
         assert_eq!(select(&["missing-directory".into()], "src/a.x"), None);
         let (_keep, empty) = rules(&[("README.md", "not a rule")]);
         assert_eq!(select(&empty, "src/a.x"), None);
     }
 
     #[test]
-    fn gives_up_on_rule_files_it_cannot_represent() {
+    fn gives_up_on_rule_files_it_cannot_judge() {
         for (name, text) in [
             ("two.yml", "id: a\n---\nid: b\n"),
             ("directive.yml", "%YAML 1.2\n---\nid: a\n"),
             (".hidden.yml", "id: a\n"),
-            ("huge.yml", &"# padding\n".repeat(MAX_RULE_TEXT / 8)),
+            ("return.yml", "id: a\rfiles: ['lib/**']\n"),
+            ("separator.yml", "id: a\u{2028}files: ['lib/**']\n"),
         ] {
             let (_keep, directories) = rules(&[(name, text)]);
             assert_eq!(select(&directories, "src/a.x"), None, "{name}");

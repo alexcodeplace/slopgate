@@ -394,6 +394,55 @@ class GateAcceptance(unittest.TestCase):
                 reported = {(identifier, file, int(line)) for identifier, file, line in re.findall(r"^\[HIGH\] (\S+) (\S+):(\d+)$", report, re.MULTILINE)}
                 self.assertEqual(reported, {finding for finding in full if finding[1] == name})
 
+    def path_rule(self, name: str, identifier: str, glob: str) -> None:
+        self.write(f".slopgate/rules/{name}.yml", f"id: {identifier}\nlanguage: Python\nfiles: ['{glob}']\nrule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n")
+
+    def test_file_scan_matches_path_lists_against_a_linked_path_as_given(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("near", "near", "src/**")
+        self.path_rule("real", "real", "packages/**")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("packages/shared/a.py", "print('bad')\n")
+        self.write("src/clean.py", "value = 1\n")
+        try:
+            os.symlink("../packages/shared", self.root / "src/shared", target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+        report = self.gate("--file", "src/shared/a.py", expected=1).stderr
+        self.assertIn("near", report)
+        self.assertNotIn("real", report)
+
+    def test_file_scan_reports_unused_suppressions_whatever_rules_apply(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("near", "near", "src/**")
+        self.path_rule("far", "far", "lib/**")
+        self.config('astRules="./rules"\n[gate]\nfile = ["critical", "high", "medium"]\n', native_ast=True, roots=["src", "tools"])
+        for name in ("src/a.py", "tools/a.py"):
+            self.write(name, "# ast-grep-ignore\nvalue = 1\n")
+            self.assertIn("unused-suppression", self.gate("--file", name, expected=1).stderr)
+        self.write("tools/a.py", "value = 1\n")
+        self.gate("--file", "tools/a.py", expected=0)
+
+    def test_file_scan_loads_rule_files_unchanged(self) -> None:
+        self.require_ast_grep()
+        # Without an identifier a rule is named after its file, and a line break added to
+        # the end of this one would become part of the expression.
+        self.write(".slopgate/rules/no-print.yml", "language: Python\nseverity: error\nmessage: Use approved logging.\nrule:\n  kind: identifier\n  regex: |\n    ^print$")
+        self.path_rule("other", "other", "src/**")
+        self.write("src/a.py", "print\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.assertIn("no-print", self.gate("--file", "src/a.py", expected=1).stderr)
+        self.config('astRules="./rules"\nastDisable=["no-print"]\n', native_ast=True)
+        self.gate("--file", "src/a.py", expected=0)
+
+    def test_duplicate_structural_rules_fail_the_scan_of_a_file_both_cover(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("one", "same", "src/**")
+        self.path_rule("two", "same", "**/*.py")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/a.py", "value = 1\n")
+        self.assertIn("Duplicate rule id", self.gate("--file", "src/a.py", expected=2).stderr)
+
     def test_broken_structural_rule_fails_every_scan_it_can_affect(self) -> None:
         self.require_ast_grep()
         self.write(".slopgate/rules/broken.yml", "id: broken\nlanguage: Python\nfiles: ['src/pkg/**']\nrule:\n  kind: no_such_kind\n")
