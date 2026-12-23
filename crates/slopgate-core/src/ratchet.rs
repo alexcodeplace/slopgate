@@ -55,7 +55,7 @@ fn is_one(value: &u32) -> bool {
 /// Exact NUL-delimited staged rename paths. Discovery errors are not evidence
 /// that no rename occurred, and filenames may contain tabs/newlines.
 pub fn staged_renames(repo_root: &Path) -> Result<HashMap<String, String>, String> {
-    let output = crate::process::run_tool(
+    let output = crate::process::run_tool_bytes(
         Path::new("git"),
         &[
             "diff",
@@ -68,6 +68,8 @@ pub fn staged_renames(repo_root: &Path) -> Result<HashMap<String, String>, Strin
         ],
         Some(repo_root),
         Some(10_000),
+        None,
+        crate::process::DEFAULT_OUTPUT_LIMIT,
     );
     if !output.ok || output.status != Some(0) {
         return Err(format!(
@@ -76,19 +78,28 @@ pub fn staged_renames(repo_root: &Path) -> Result<HashMap<String, String>, Strin
             output.stderr
         ));
     }
-    if !output.stdout.is_empty() && !output.stdout.ends_with('\0') {
-        return Err("rename paths are not NUL-terminated".into());
+    let mut renames = HashMap::new();
+    if output.stdout.is_empty() {
+        return Ok(renames);
     }
-    let parts: Vec<_> = output.stdout.split_terminator('\0').collect();
+    let Some(records) = output.stdout.strip_suffix(b"\0") else {
+        return Err("rename paths are not NUL-terminated".into());
+    };
+    let parts: Vec<&[u8]> = records.split(|byte| *byte == 0).collect();
     if parts.len() % 3 != 0 {
         return Err("malformed rename record".into());
     }
-    let mut renames = HashMap::new();
     for record in parts.chunks(3) {
-        if !record[0].starts_with('R') || record[1].is_empty() || record[2].is_empty() {
+        if !record[0].starts_with(b"R") || record[1].is_empty() || record[2].is_empty() {
             return Err("invalid rename record".into());
         }
-        renames.insert(record[2].to_string(), record[1].to_string());
+        // Findings and baseline entries have UTF-8 paths. No other rename connects them.
+        if let (Ok(old), Ok(new)) = (
+            std::str::from_utf8(record[1]),
+            std::str::from_utf8(record[2]),
+        ) {
+            renames.insert(new.to_string(), old.to_string());
+        }
     }
     Ok(renames)
 }

@@ -673,24 +673,12 @@ pub fn run_gate_with_stderr(
     }
 
     if !errors.is_empty() {
-        for error in &errors {
-            gate_stderr.notice(&format!("INCOMPLETE: {error}"));
-        }
-        return GateResult {
-            violations: collected,
-            code: 2,
-            errors,
-            coverage,
-        };
+        return incomplete(gate_stderr, collected, errors, coverage);
     }
     let suppressions = load_suppressions(Path::new(&config.suppressions_path));
     if let Some(error) = suppressions.error {
-        return GateResult {
-            violations: collected,
-            code: 2,
-            errors: vec![format!("invalid suppressions: {error}")],
-            coverage,
-        };
+        let error = format!("invalid suppressions: {error}");
+        return incomplete(gate_stderr, collected, vec![error], coverage);
     }
     let mut violations = apply_gate_filters(collected, config, mode, Some(gate_stderr));
 
@@ -698,12 +686,8 @@ pub fn run_gate_with_stderr(
     if eff_tier == Tier::Commit {
         let bl = load_baseline(Path::new(&config.baseline_path));
         if let Some(err) = &bl.error {
-            return GateResult {
-                violations,
-                code: 2,
-                errors: vec![format!("invalid baseline: {err}")],
-                coverage,
-            };
+            let error = format!("invalid baseline: {err}");
+            return incomplete(gate_stderr, violations, vec![error], coverage);
         }
         if bl.missing && !violations.is_empty() {
             gate_stderr.warning(
@@ -714,14 +698,7 @@ pub fn run_gate_with_stderr(
         let renames = if mode == Mode::Staged && !violations.is_empty() && !bl.entries.is_empty() {
             match staged_renames(Path::new(&config.repo_root)) {
                 Ok(renames) => renames,
-                Err(error) => {
-                    return GateResult {
-                        violations,
-                        code: 2,
-                        errors: vec![error],
-                        coverage,
-                    }
-                }
+                Err(error) => return incomplete(gate_stderr, violations, vec![error], coverage),
             }
         } else {
             HashMap::new()
@@ -755,6 +732,24 @@ pub fn run_gate_with_stderr(
     GateResult {
         violations,
         code: 1,
+        errors,
+        coverage,
+    }
+}
+
+/// Every incomplete check says why. Its exit code alone would leave the reader guessing.
+fn incomplete(
+    gate_stderr: &mut GateStderr<'_>,
+    violations: Vec<Violation>,
+    errors: Vec<String>,
+    coverage: Vec<Coverage>,
+) -> GateResult {
+    for error in &errors {
+        gate_stderr.notice(&format!("INCOMPLETE: {error}"));
+    }
+    GateResult {
+        violations,
+        code: 2,
         errors,
         coverage,
     }

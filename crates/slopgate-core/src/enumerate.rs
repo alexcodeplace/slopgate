@@ -80,17 +80,14 @@ impl ProposedCommit {
     /// commit only where the two hold the same content. Paths outside the commit are
     /// not a reason to refuse it. Never stash or rewrite user files.
     pub fn read(repo_root: &Path) -> Result<Self, String> {
-        // Git may store refreshed file times in the index here. Without that, unchanged
-        // files with new times would be read again by every check until the next commit.
-        Self::parse(&git_status(repo_root, &[])?)
+        Self::parse(&git_status(repo_root)?)
     }
 
     /// Whether the same change to the same commit is still proposed. A difference after an
     /// analysis reveals a concurrent writer that changed and staged inputs while leaving a
     /// superficially clean worktree.
     pub fn is_unchanged(&self, repo_root: &Path) -> Result<bool, String> {
-        let now = Self::parse(&git_status(repo_root, &["--no-optional-locks"])?)?;
-        Ok(now.identity == self.identity)
+        Ok(Self::read(repo_root)?.identity == self.identity)
     }
 
     fn parse(status: &[u8]) -> Result<Self, String> {
@@ -165,21 +162,23 @@ impl ProposedCommit {
     }
 }
 
-fn git_status(repo_root: &Path, options: &[&str]) -> Result<Vec<u8>, String> {
-    let arguments = [
-        "-c",
-        "status.relativePaths=false",
-        "status",
-        "--porcelain=v2",
-        "--branch",
-        "--no-ahead-behind",
-        "--untracked-files=no",
-        "--no-renames",
-        "-z",
-    ];
+fn git_status(repo_root: &Path) -> Result<Vec<u8>, String> {
     let output = run_tool_bytes(
         Path::new("git"),
-        &[options, arguments.as_slice()].concat(),
+        &[
+            // Status would hold the index lock while it reads files and submodules. Other
+            // git commands would fail meanwhile, and a timeout would leave the lock behind.
+            "--no-optional-locks",
+            "-c",
+            "status.relativePaths=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=no",
+            "--no-renames",
+            "-z",
+        ],
         Some(repo_root),
         Some(10_000),
         None,

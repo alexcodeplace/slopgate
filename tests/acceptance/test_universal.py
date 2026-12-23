@@ -260,14 +260,45 @@ class GateAcceptance(unittest.TestCase):
         old = os.fsdecode(b"docs/caf\xe9.txt")
         (self.root / "docs").mkdir()
         (self.root / old).write_text("text\n", encoding="utf-8")
+        self.write("src/accepted.data", "FORBIDDEN_TOKEN\n")
+        self.gate("baseline", expected=0)
         self.git("add", ".")
         self.git("commit", "--quiet", "--message", "base")
         self.git("checkout", "--quiet", "-b", os.fsdecode(b"caf\xe9"))
-        self.git("rm", "--quiet", old)
-        self.gate("--staged", expected=0)
-        self.write("src/source.data", "FORBIDDEN_TOKEN\n")
+        for change in (["rm", old], ["mv", old, "docs/cafe.txt"]):
+            with self.subTest(change=change[0]):
+                self.git(*change)
+                self.gate("--staged", expected=0)
+                self.write("src/source.data", "FORBIDDEN_TOKEN\n")
+                self.git("add", ".")
+                self.assertIn("project/no-slop", self.gate("--staged", expected=1).stderr)
+                self.git("reset", "--quiet", "--hard")
+
+    def test_commit_check_neither_needs_nor_changes_the_index_lock(self) -> None:
+        self.add_regex()
         self.git("add", ".")
-        self.assertIn("project/no-slop", self.gate("--staged", expected=1).stderr)
+        self.git("commit", "--quiet", "--message", "base")
+        self.write("src/source.data", "clean change\n")
+        self.git("add", ".")
+        # Git would store the new time of the unchanged file if it could take the lock.
+        os.utime(self.root / "src/source.data", (1, 1))
+        index, lock = self.root / ".git/index", self.root / ".git/index.lock"
+        before = index.read_bytes()
+        self.gate("--staged", expected=0)
+        self.assertFalse(lock.exists())
+        lock.write_bytes(b"")
+        self.gate("--staged", expected=0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_a_check_that_cannot_use_its_policy_files_says_so(self) -> None:
+        self.add_regex()
+        self.git("add", ".")
+        for name in ("suppressions", "baseline"):
+            with self.subTest(name=name):
+                broken = self.write(f".slopgate/{name}.json", "{")
+                self.assertIn(f"INCOMPLETE: invalid {name}", self.gate("--staged", expected=2).stderr)
+                broken.unlink()
 
     def test_adapter_cannot_change_a_staged_file_while_claiming_success(self) -> None:
         for behavior, message in (("mutate-index", "tree changed"), ("mutate-worktree", "staged inputs changed during execution")):
