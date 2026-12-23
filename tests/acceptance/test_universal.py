@@ -265,7 +265,7 @@ class GateAcceptance(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "--quiet", "--message", "base")
         self.git("checkout", "--quiet", "-b", os.fsdecode(b"caf\xe9"))
-        for change in (["rm", old], ["mv", old, "docs/cafe.txt"]):
+        for change in (["rm", "--quiet", old], ["mv", old, "docs/cafe.txt"]):
             with self.subTest(change=change[0]):
                 self.git(*change)
                 self.gate("--staged", expected=0)

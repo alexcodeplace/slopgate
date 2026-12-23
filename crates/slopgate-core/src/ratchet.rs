@@ -86,7 +86,7 @@ pub fn staged_renames(repo_root: &Path) -> Result<HashMap<String, String>, Strin
         return Err("rename paths are not NUL-terminated".into());
     };
     let parts: Vec<&[u8]> = records.split(|byte| *byte == 0).collect();
-    if parts.len() % 3 != 0 {
+    if !parts.len().is_multiple_of(3) {
         return Err("malformed rename record".into());
     }
     for record in parts.chunks(3) {
