@@ -1,15 +1,15 @@
 //! Remembers which rule sets ast-grep has loaded without an error.
 //!
 //! A commit check has to notice a rule that ast-grep cannot load, even when that rule
-//! does not concern the commit. Loading is a function of the rule files and of
-//! ast-grep itself, so a set that loaded completely does not have to be loaded again
-//! until one of them changes. A lost or unwritable record only costs one complete load.
+//! does not concern the commit. Whether a set loads depends on the rule files, on
+//! ast-grep and on how this program runs it, so a set that loaded completely does not
+//! have to be loaded again until one of the three changes (SG-PERF-002). A missing or
+//! unwritable record only costs one complete load.
 
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 /// Records are empty files. Rule sets change rarely, so all of them are dropped before
 /// their number could matter.
@@ -24,18 +24,17 @@ impl LoadRecord {
     pub fn new(records: &Path, binary: &Path, rules: &[u8; 32]) -> Option<Self> {
         let binary = binary.canonicalize().ok()?;
         let mut start = [0; 2];
-        let mut file = fs::File::open(&binary).ok()?;
-        file.read_exact(&mut start).ok()?;
+        fs::File::open(&binary)
+            .and_then(|mut file| file.read_exact(&mut start))
+            .ok()?;
         if start == *b"#!" {
             return None;
         }
-        let metadata = file.metadata().ok()?;
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let mut identity = Sha256::new();
         identity.update(rules);
-        identity.update(metadata.len().to_le_bytes());
-        identity.update(modified.as_nanos().to_le_bytes());
-        identity.update(binary.as_os_str().as_encoded_bytes());
+        for program in [binary, std::env::current_exe().ok()?] {
+            identity.update(program_identity(&program)?);
+        }
         let name: String = identity
             .finalize()
             .iter()
@@ -66,6 +65,20 @@ impl LoadRecord {
     }
 }
 
+/// Differs after an executable was written or replaced. Installers may give every release
+/// the same modification time, but on Unix no program can set the time of the last change.
+fn program_identity(program: &Path) -> Option<String> {
+    let metadata = fs::metadata(program).ok()?;
+    #[cfg(unix)]
+    let written = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let written = (metadata.created().ok()?, metadata.modified().ok()?);
+    Some(format!("{program:?} {} {written:?}\n", metadata.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +105,24 @@ mod tests {
         assert!(!record(1).unwrap().exists());
         fs::write(&binary, "#!/bin/sh\n").unwrap();
         assert_eq!(record(1), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_executable_is_noticed_despite_its_old_size_and_modification_time() {
+        let directory = TempDir::new().unwrap();
+        let binary = directory.path().join("ast-grep");
+        fs::write(&binary, "\x7fELF one").unwrap();
+        let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+        let record = || LoadRecord::new(directory.path(), &binary, &[0; 32]).unwrap();
+        let before = record();
+        // The file system may round the time of a change to a clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(&binary, "\x7fELF two").unwrap();
+        let file = fs::File::options().write(true).open(&binary).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(fs::metadata(&binary).unwrap().modified().unwrap(), modified);
+        assert_ne!(record(), before);
     }
 
     #[test]
