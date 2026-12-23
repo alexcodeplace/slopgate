@@ -254,6 +254,21 @@ class GateAcceptance(unittest.TestCase):
         result = self.gate("--staged", expected=2)
         self.assertIn("tree changed", result.stderr)
 
+    @unittest.skipUnless(sys.platform == "linux", "other systems do not store such names")
+    def test_a_name_in_another_encoding_outside_the_scan_does_not_stop_a_commit_check(self) -> None:
+        self.add_regex()
+        old = os.fsdecode(b"docs/caf\xe9.txt")
+        (self.root / "docs").mkdir()
+        (self.root / old).write_text("text\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--message", "base")
+        self.git("checkout", "--quiet", "-b", os.fsdecode(b"caf\xe9"))
+        self.git("rm", "--quiet", old)
+        self.gate("--staged", expected=0)
+        self.write("src/source.data", "FORBIDDEN_TOKEN\n")
+        self.git("add", ".")
+        self.assertIn("project/no-slop", self.gate("--staged", expected=1).stderr)
+
     def test_adapter_cannot_change_a_staged_file_while_claiming_success(self) -> None:
         for behavior, message in (("mutate-index", "tree changed"), ("mutate-worktree", "staged inputs changed during execution")):
             with self.subTest(behavior=behavior):

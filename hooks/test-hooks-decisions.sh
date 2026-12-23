@@ -210,6 +210,8 @@ commit_chk 0 "$SITE"     "the words on separate lines"                'echo git\
 commit_chk 0 "$SITE"     "a commit only in the description"           'ls","description":"git commit'
 commit_chk 1 "$SITE"     "a commit behind escaped quotes"             'echo \"a\\\\\" \u0026\u0026 git  commit -m \"x\"'
 commit_chk 1 "$SITE"     "an escaped space is decoded"                'git\u0020commit -m x'
+commit_chk 1 "$SITE"     "an escaped letter is decoded"               '\u0067it commit -m \"git commit\"'
+commit_chk 0 "$SITE"     "a literal backslash is not an escape"       'echo \\\\u0067it git-commit'
 commit_chk 1 "$SITE"     "a command that is not the first member"     'git commit -m x' '"description":"d",'
 commit_chk 0 "$PLAIN"    "a commit in a repository without a config"  'git commit -m x'
 commit_chk 0 "$LOOSE"    "a commit outside git"                       'git commit -m x'

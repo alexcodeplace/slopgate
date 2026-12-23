@@ -290,10 +290,11 @@ pub fn collect_violations(
             &AstGrepScanOpts {
                 rules: match mode {
                     Mode::File => RuleLoading::Applicable,
-                    Mode::Staged => RuleLoading::CompleteOnce,
+                    Mode::Staged => {
+                        load_records().map_or(RuleLoading::Complete, RuleLoading::CompleteOnce)
+                    }
                     Mode::Full => RuleLoading::Complete,
                 },
-                load_records: load_records(),
                 timeout_ms: Some(if tier == Tier::Fast { 5_000 } else { 60_000 }),
                 ..Default::default()
             },
@@ -503,9 +504,9 @@ pub fn collect_violations(
     }
     // Findings describe the commit only if it did not change while files were read.
     if let (Some(before), true) = (&proposed, reads_project || !files.is_empty()) {
-        match ProposedCommit::read(Path::new(&config.repo_root)) {
-            Ok(after) if after.is_same_change(before) => {}
-            Ok(_) => result.errors.push(
+        match before.is_unchanged(Path::new(&config.repo_root)) {
+            Ok(true) => {}
+            Ok(false) => result.errors.push(
                 "proposed commit tree changed during checking; rerun on stable inputs".into(),
             ),
             Err(error) => result

@@ -6,6 +6,7 @@
 //! this reader does not recognize keeps the rule or gives up on narrowing, and the
 //! caller loads the complete directories whenever the narrowed run is not verified.
 
+use super::loadable_rules::last_change;
 use crate::glob::StarGlob;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -27,6 +28,8 @@ pub(super) struct RuleFile {
     /// rule without an identifier.
     pub path: PathBuf,
     pub text: String,
+    /// Makes two readings equal only if nothing wrote the file between them.
+    last_change: String,
 }
 
 impl RuleFiles {
@@ -50,11 +53,15 @@ impl RuleFiles {
                 if !entry.file_type().is_file() || !matches!(extension, Some("yml" | "yaml")) {
                     continue;
                 }
+                let last_change = last_change(&entry.metadata().ok()?);
                 let text = fs::read_to_string(entry.path()).ok()?;
                 single_document(&text)?;
                 let name = entry.path().strip_prefix(directory).ok()?;
-                let path = Path::new(&index.to_string()).join(name);
-                rules.push(RuleFile { path, text });
+                rules.push(RuleFile {
+                    path: Path::new(&index.to_string()).join(name),
+                    text,
+                    last_change,
+                });
             }
         }
         (!rules.is_empty()).then_some(Self(rules))
@@ -64,7 +71,8 @@ impl RuleFiles {
         &self.0
     }
 
-    /// Differs whenever a rule is added, removed, renamed or edited.
+    /// Differs whenever a rule is added, removed, renamed or edited, but not between two
+    /// checkouts of the same rules.
     pub fn digest(&self) -> [u8; 32] {
         let mut digest = Sha256::new();
         for rule in &self.0 {
@@ -462,33 +470,26 @@ mod tests {
         let (_keep, more) = rules(&[("b.yml", "severity: error\n")]);
         directories.extend(more);
         let read = RuleFiles::read(&directories).unwrap();
-        let rule = |path: &str, text: &str| RuleFile {
-            path: PathBuf::from(path),
-            text: text.to_string(),
-        };
         let expected = [
-            rule("0/a.yml", "id: a\nfiles: ['lib/**']\n"),
-            rule("0/b.yml", "---\nid: b\nfiles: ['src/**']\n"),
-            rule("0/nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
-            rule("1/b.yml", "severity: error\n"),
+            ("0/a.yml", "id: a\nfiles: ['lib/**']\n"),
+            ("0/b.yml", "---\nid: b\nfiles: ['src/**']\n"),
+            ("0/nested/c.yaml", "id: c\r\nregex: |\r\n  c"),
+            ("1/b.yml", "severity: error\n"),
         ];
-        assert_eq!(read.files(), expected);
-        let selected = |targets: &[&str]| {
+        let content = |rule: &RuleFile| (rule.path.clone(), rule.text.clone());
+        let found: Vec<_> = read.files().iter().map(content).collect();
+        assert_eq!(
+            found,
+            expected.map(|(path, text)| (PathBuf::from(path), text.to_string()))
+        );
+        let selected = |targets: &[&str]| -> Option<Vec<PathBuf>> {
             let targets: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
-            read.applicable(&targets).map(|rules| {
-                rules
-                    .iter()
-                    .map(|rule| rule.path.clone())
-                    .collect::<Vec<_>>()
-            })
+            let rules = read.applicable(&targets)?;
+            Some(rules.iter().map(|rule| rule.path.clone()).collect())
         };
-        let paths = |indexes: &[usize]| {
-            Some(
-                indexes
-                    .iter()
-                    .map(|index| expected[*index].path.clone())
-                    .collect(),
-            )
+        let paths = |indexes: &[usize]| -> Option<Vec<PathBuf>> {
+            let paths = indexes.iter().map(|index| found[*index].0.clone());
+            Some(paths.collect())
         };
         assert_eq!(selected(&["src/a.x"]), paths(&[1, 2, 3]));
         assert_eq!(selected(&["src/a.x", "lib/a.x"]), paths(&[0, 1, 2, 3]));
@@ -498,6 +499,21 @@ mod tests {
         assert_eq!(RuleFiles::read(&["missing-directory".into()]), None);
         let (_keep, empty) = rules(&[("README.md", "not a rule")]);
         assert_eq!(RuleFiles::read(&empty), None);
+    }
+
+    /// A rule could be broken, repaired while ast-grep loads it, and broken again.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_rule_file_is_noticed_although_its_text_is_the_same() {
+        let (keep, directories) = rules(&[("a.yml", "id: a\n")]);
+        let before = RuleFiles::read(&directories).unwrap();
+        assert_eq!(RuleFiles::read(&directories).unwrap(), before);
+        // The file system may round the time of a change to a clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(keep.path().join("a.yml"), "id: a\n").unwrap();
+        let after = RuleFiles::read(&directories).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(after.digest(), before.digest());
     }
 
     #[test]

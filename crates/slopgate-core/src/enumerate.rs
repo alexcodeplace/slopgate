@@ -1,5 +1,5 @@
 //! Deterministic, fallible, language-neutral source discovery (SG-SCOPE-001).
-use crate::process::{run_tool, run_tool_with_input};
+use crate::process::{run_tool, run_tool_bytes};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
@@ -62,8 +62,9 @@ fn repository_relative(file: &str) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposedCommit {
     /// The current commit, then every staged entry with its modes and object IDs. They
-    /// identify the complete proposed tree, including configuration and deletions.
-    identity: Vec<String>,
+    /// identify the complete proposed tree, including configuration and deletions. These
+    /// are git's own bytes, because a name in another encoding must not stop a check.
+    identity: Vec<u8>,
     /// Added and modified paths.
     written: Vec<String>,
     /// Tracked paths whose working-tree content is not part of the commit.
@@ -79,87 +80,67 @@ impl ProposedCommit {
     /// commit only where the two hold the same content. Paths outside the commit are
     /// not a reason to refuse it. Never stash or rewrite user files.
     pub fn read(repo_root: &Path) -> Result<Self, String> {
-        let output = run_tool_with_input(
-            Path::new("git"),
-            &[
-                // A reader must not make a concurrent git command fail on its lock.
-                "--no-optional-locks",
-                "-c",
-                "status.relativePaths=false",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "--untracked-files=no",
-                "--no-renames",
-                "-z",
-            ],
-            Some(repo_root),
-            Some(10_000),
-            None,
-            MAX_STATUS_BYTES,
-        );
-        if !output.ok || output.status != Some(0) {
-            return Err(format!(
-                "cannot identify proposed commit: {} {}",
-                output.error.unwrap_or_default(),
-                output.stderr.trim()
-            ));
-        }
-        Self::parse(&output.stdout)
+        // Git may store refreshed file times in the index here. Without that, unchanged
+        // files with new times would be read again by every check until the next commit.
+        Self::parse(&git_status(repo_root, &[])?)
     }
 
-    fn parse(status: &str) -> Result<Self, String> {
-        if !status.is_empty() && !status.ends_with('\0') {
-            return Err("git returned a non-NUL-terminated status".into());
-        }
+    /// Whether the same change to the same commit is still proposed. A difference after an
+    /// analysis reveals a concurrent writer that changed and staged inputs while leaving a
+    /// superficially clean worktree.
+    pub fn is_unchanged(&self, repo_root: &Path) -> Result<bool, String> {
+        let now = Self::parse(&git_status(repo_root, &["--no-optional-locks"])?)?;
+        Ok(now.identity == self.identity)
+    }
+
+    fn parse(status: &[u8]) -> Result<Self, String> {
+        let Some(records) = status.strip_suffix(b"\0") else {
+            return Err("git returned a status that is not NUL-terminated".into());
+        };
         let mut commit = Self {
             identity: Vec::new(),
             written: Vec::new(),
             unstaged: 0,
         };
         let mut differing = Vec::new();
-        for record in status.split_terminator('\0') {
-            if let Some(header) = record.strip_prefix("# ") {
-                if header.starts_with("branch.oid ") {
-                    commit.identity.push(record.to_string());
+        for record in records.split(|byte| *byte == 0) {
+            if record.starts_with(b"# ") {
+                if record.starts_with(b"# branch.oid ") {
+                    commit.identify(record);
                 }
                 continue;
             }
             // "1 XY sub mH mI mW hH hI path" or, unmerged, "u XY sub m1 m2 m3 mW h1 h2 h3 path"
-            let fields = if record.starts_with("u ") { 11 } else { 9 };
-            let parts: Vec<&str> = record.splitn(fields, ' ').collect();
-            let (staged, unstaged) = match (parts.first(), parts.get(1).map(|xy| xy.as_bytes())) {
-                (Some(&"1"), Some(&[staged, unstaged])) if parts.len() == fields => {
-                    (staged != b'.', unstaged != b'.')
-                }
-                (Some(&"u"), Some(_)) if parts.len() == fields => (true, true),
-                _ => {
-                    return Err(format!(
-                        "git returned an unexpected status record: {record:?}"
-                    ))
-                }
-            };
-            let path = repository_relative(parts[fields - 1])?;
+            let unmerged = record.starts_with(b"u ");
+            let fields = if unmerged { 11 } else { 9 };
+            let parts: Vec<&[u8]> = record.splitn(fields, |byte| *byte == b' ').collect();
+            if parts.len() != fields || parts[1].len() != 2 || !(unmerged || parts[0] == b"1") {
+                let record = String::from_utf8_lossy(record);
+                return Err(format!(
+                    "git returned an unexpected status record: {record:?}"
+                ));
+            }
+            let path = parts[fields - 1];
+            let staged = unmerged || parts[1][0] != b'.';
+            let unstaged = unmerged || parts[1][1] != b'.';
             commit.unstaged += usize::from(unstaged);
             if staged {
-                commit.identity.push(record.to_string());
-                if parts[1].starts_with(['A', 'M']) {
-                    commit.written.push(path.clone());
-                }
-                if unstaged {
-                    differing.push(path);
-                }
+                commit.identify(record);
+            }
+            if staged && unstaged {
+                differing.push(String::from_utf8_lossy(path));
+            } else if matches!(parts[1][0], b'A' | b'M') {
+                let path = std::str::from_utf8(path).map_err(|_| {
+                    let path = String::from_utf8_lossy(path);
+                    format!("git returned a path that is not UTF-8: {path:?}")
+                })?;
+                commit.written.push(repository_relative(path)?);
             }
         }
-        if commit
-            .identity
-            .first()
-            .is_none_or(|first| !first.starts_with("# "))
-        {
+        if !commit.identity.starts_with(b"# ") {
             return Err("git did not report the current commit".into());
         }
-        match differing.first() {
+        match differing.iter().min() {
             None => Ok(commit),
             Some(first) => Err(format!(
                 "staged snapshot is inconsistent: {} path(s) in this commit differ from the working tree, including {first:?}; stage their current content or restore the staged content before checking",
@@ -168,11 +149,9 @@ impl ProposedCommit {
         }
     }
 
-    /// Whether both describe the same change to the same commit. A difference between
-    /// before and after an analysis reveals a concurrent writer that changed and staged
-    /// inputs while leaving a superficially clean worktree.
-    pub fn is_same_change(&self, other: &Self) -> bool {
-        self.identity == other.identity
+    fn identify(&mut self, record: &[u8]) {
+        self.identity.extend_from_slice(record);
+        self.identity.push(0);
     }
 
     /// Count tracked changes and untracked files that a whole-project check reads
@@ -184,6 +163,36 @@ impl ProposedCommit {
         )?;
         Ok(self.unstaged + untracked.len())
     }
+}
+
+fn git_status(repo_root: &Path, options: &[&str]) -> Result<Vec<u8>, String> {
+    let arguments = [
+        "-c",
+        "status.relativePaths=false",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=no",
+        "--no-renames",
+        "-z",
+    ];
+    let output = run_tool_bytes(
+        Path::new("git"),
+        &[options, arguments.as_slice()].concat(),
+        Some(repo_root),
+        Some(10_000),
+        None,
+        MAX_STATUS_BYTES,
+    );
+    if !output.ok || output.status != Some(0) {
+        return Err(format!(
+            "cannot identify proposed commit: {} {}",
+            output.error.unwrap_or_default(),
+            output.stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
 }
 
 pub fn list_source_files(
@@ -570,26 +579,28 @@ mod tests {
     }
 
     #[test]
-    fn a_proposed_commit_is_the_same_only_with_equal_content_and_parent() {
+    fn a_proposed_commit_is_unchanged_only_with_equal_content_and_parent() {
         let dir = tempfile::tempdir().unwrap();
         write_tree(dir.path());
         git_init_commit(dir.path(), &["src/a/foo.ts", "src/b.tsx"]);
-        let read = || ProposedCommit::read(dir.path()).unwrap();
         fs::write(dir.path().join("src/a/foo.ts"), "// one").unwrap();
         git(dir.path(), &["add", "src/a/foo.ts"]);
-        let before = read();
+        let before = ProposedCommit::read(dir.path()).unwrap();
+        let unchanged = || before.is_unchanged(dir.path()).unwrap();
 
         fs::write(dir.path().join("src/b.tsx"), "// not part of it").unwrap();
-        assert!(read().is_same_change(&before));
+        assert!(unchanged());
         fs::write(dir.path().join("src/a/foo.ts"), "// two").unwrap();
+        assert!(before.is_unchanged(dir.path()).is_err());
         git(dir.path(), &["add", "src/a/foo.ts"]);
-        assert!(!read().is_same_change(&before));
+        assert!(!unchanged());
         fs::write(dir.path().join("src/a/foo.ts"), "// one").unwrap();
         git(dir.path(), &["add", "src/a/foo.ts"]);
-        assert!(read().is_same_change(&before));
+        assert!(unchanged());
         git(dir.path(), &["rm", "--cached", "--quiet", "src/b.tsx"]);
-        assert!(!read().is_same_change(&before));
+        assert!(!unchanged());
         git(dir.path(), &["reset", "--quiet", "src/b.tsx"]);
+        assert!(unchanged());
         git(
             dir.path(),
             &[
@@ -601,44 +612,55 @@ mod tests {
                 "other",
             ],
         );
-        assert!(!read().is_same_change(&before));
+        assert!(!unchanged());
     }
 
     #[test]
     fn reads_every_status_record_or_fails() {
         const OID: &str = "78981922613b2afb6025042ff6bd878ac1994e85";
-        let entry =
-            |xy: &str, path: &str| format!("1 {xy} N... 100644 100644 100644 {OID} {OID} {path}\0");
-        let head = format!("# branch.oid {OID}\0# branch.head main\0# stash 2\0");
+        let entry = |xy: &str, path: &[u8]| {
+            let record = format!("1 {xy} N... 100644 100644 100644 {OID} {OID} ");
+            [record.as_bytes(), path, b"\0"].concat()
+        };
+        // Names in another encoding matter only where a file has to be read.
+        let mut head = format!("# branch.oid {OID}\0# stash 2\0").into_bytes();
+        head.extend_from_slice(b"# branch.head caf\xe9\0");
         let changes = [
-            entry("A.", "sp ace/a"),
-            entry("M.", "b"),
-            entry("D.", "gone"),
-            entry("T.", "link"),
-            entry(".M", "edited"),
-            entry(".A", "intended"),
+            entry("A.", b"sp ace/a"),
+            entry("M.", b"b"),
+            entry("D.", b"gone/caf\xe9"),
+            entry("T.", b"link"),
+            entry(".M", b"edited/caf\xe9"),
+            entry(".A", b"intended"),
         ];
-        let commit = ProposedCommit::parse(&(head.clone() + &changes.concat())).unwrap();
+        let commit = ProposedCommit::parse(&[head.clone(), changes.concat()].concat()).unwrap();
         assert_eq!(commit.written, ["sp ace/a", "b"]);
-        assert_eq!((commit.identity.len(), commit.unstaged), (5, 2));
+        assert_eq!(commit.unstaged, 2);
+        let staged = commit.identity.iter().filter(|byte| **byte == 0).count();
+        assert_eq!(staged, 5, "the current commit and four entries");
 
-        let unmerged = format!("u UU N... 1 1 1 1 {OID} {OID} {OID} conflict\0");
-        for (record, message) in [
-            (entry("MM", "b"), "1 path(s) in this commit differ"),
-            (unmerged, "including \"conflict\""),
-            (entry("M.", "../out"), "invalid repository-relative path"),
-            (entry("M.", ""), "invalid repository-relative path"),
-            ("1 M. N... 100644\0".into(), "unexpected status record"),
-            ("2 R. rest\0".into(), "unexpected status record"),
-            ("? new\0".into(), "unexpected status record"),
-            (entry("M", "b"), "unexpected status record"),
-            ("1 M.".into(), "non-NUL-terminated"),
+        // Git lists unmerged paths last. The message names the first path by name.
+        let unmerged = format!("u UU N... 1 1 1 1 {OID} {OID} {OID} a\0").into_bytes();
+        for (records, message) in [
+            (entry("MM", b"b"), "1 path(s) in this commit differ"),
+            (
+                [entry("MM", b"b"), unmerged].concat(),
+                "2 path(s) in this commit differ from the working tree, including \"a\"",
+            ),
+            (entry("A.", b"caf\xe9"), "a path that is not UTF-8"),
+            (entry("M.", b"../out"), "invalid repository-relative path"),
+            (entry("M.", b""), "invalid repository-relative path"),
+            (entry("M", b"b"), "unexpected status record"),
+            (b"1 M. N... 100644\0".to_vec(), "unexpected status record"),
+            (b"2 R. rest\0".to_vec(), "unexpected status record"),
+            (b"? new\0".to_vec(), "unexpected status record"),
+            (b"1 M.".to_vec(), "not NUL-terminated"),
         ] {
-            let error = ProposedCommit::parse(&(head.clone() + &record)).unwrap_err();
-            assert!(error.contains(message), "{record:?}: {error}");
+            let error = ProposedCommit::parse(&[head.clone(), records].concat()).unwrap_err();
+            assert!(error.contains(message), "{message}: {error}");
         }
-        for status in ["", "# branch.head main\0", &entry("M.", "b")] {
-            assert!(ProposedCommit::parse(status).is_err(), "{status:?}");
+        for status in [vec![], b"# branch.head main\0".to_vec(), entry("M.", b"b")] {
+            assert!(ProposedCommit::parse(&status).is_err(), "{status:?}");
         }
     }
 

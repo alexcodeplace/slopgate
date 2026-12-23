@@ -29,13 +29,14 @@ pub struct AstGrepScanResult {
 
 /// Which configured rules a scan loads. Leaving rules out never changes the findings, only
 /// whether a rule that ast-grep cannot load is noticed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RuleLoading {
     /// Every rule has to load.
     #[default]
     Complete,
-    /// Every rule has to load, but a set that already did is not loaded again to show it.
-    CompleteOnce,
+    /// Every rule has to load, but a set that this directory remembers as loaded is not
+    /// loaded again to show it.
+    CompleteOnce(PathBuf),
     /// Only rules whose own path lists can include a target have to load.
     Applicable,
 }
@@ -46,9 +47,6 @@ pub struct AstGrepScanOpts {
     /// Allow directory targets for explicitly configured fixture self-tests.
     pub raw_targets: bool,
     pub rules: RuleLoading,
-    /// Directory that remembers rule sets which loaded completely. Without it,
-    /// [`RuleLoading::CompleteOnce`] loads every rule each time.
-    pub load_records: Option<PathBuf>,
     /// Total AST execution budget, excluding bounded executable resolution.
     pub timeout_ms: Option<u64>,
     /// Overrides `PATH` for ast-grep resolution only (unit tests).
@@ -66,42 +64,53 @@ pub struct AstGrepParseResult {
 /// Resolve `node_modules/.bin/ast-grep` under `repo_root`, then `ast-grep` on PATH.
 /// Returns `(None, "")` when neither is available.
 pub fn resolve_ast_grep_bin(repo_root: &Path) -> (Option<PathBuf>, String) {
-    resolve_ast_grep_bin_inner(repo_root, None, &|_| false)
+    match find_ast_grep(repo_root, None) {
+        Some(found) => (Some(found.path), found.source.into()),
+        None => (None, String::new()),
+    }
 }
 
-/// A PATH candidate has to show that it runs, unless `known_to_run` already knows.
-fn resolve_ast_grep_bin_inner(
-    repo_root: &Path,
-    path_env: Option<&OsStr>,
-    known_to_run: &dyn Fn(&Path) -> bool,
-) -> (Option<PathBuf>, String) {
-    if let Some(local) = resolve_local_bin(repo_root) {
-        return (Some(local), "local".into());
+struct AstGrep {
+    path: PathBuf,
+    source: &'static str,
+    /// Known only where the search had to ask for it.
+    version: Option<String>,
+}
+
+fn find_ast_grep(repo_root: &Path, path_env: Option<&OsStr>) -> Option<AstGrep> {
+    if let Some(path) = resolve_local_bin(repo_root) {
+        return Some(AstGrep {
+            path,
+            source: "local",
+            version: None,
+        });
     }
     let path = path_env
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(if cfg!(windows) {
+    std::env::split_paths(&path).find_map(|directory| {
+        let path = directory.join(if cfg!(windows) {
             "ast-grep.exe"
         } else {
             "ast-grep"
         });
-        if !candidate.is_file() {
-            continue;
-        }
-        let runs = known_to_run(&candidate) || {
-            let version = ["--version"];
-            let output =
-                crate::process::run_tool(&candidate, &version, Some(repo_root), Some(2_000));
-            output.ok && output.status == Some(0)
-        };
-        if runs {
-            return (Some(candidate), "path".into());
-        }
+        let version = Some(reported_version(&path, repo_root)?);
+        Some(AstGrep {
+            path,
+            source: "path",
+            version,
+        })
+    })
+}
+
+/// What an ast-grep executable answers when asked for its version. `None` if it does not run.
+fn reported_version(path: &Path, repo_root: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
     }
-    (None, String::new())
+    let output = crate::process::run_tool(path, &["--version"], Some(repo_root), Some(2_000));
+    (output.ok && output.status == Some(0)).then_some(output.stdout)
 }
 
 #[cfg(not(windows))]
@@ -338,31 +347,33 @@ fn run_ast_grep_scan_in(
         }
     }
     let repo_root = Path::new(&config.repo_root);
+    let configured = config.ast_binary.as_ref().map(|binary| AstGrep {
+        path: PathBuf::from(binary),
+        source: "configured",
+        version: None,
+    });
+    let Some(ast_grep) =
+        configured.or_else(|| find_ast_grep(repo_root, opts.path_env.as_deref().map(OsStr::new)))
+    else {
+        return failed(MISSING_BIN_MSG.to_string());
+    };
     let rules = match opts.rules {
         RuleLoading::Complete => None,
-        RuleLoading::CompleteOnce | RuleLoading::Applicable => {
+        RuleLoading::CompleteOnce(_) | RuleLoading::Applicable => {
             RuleFiles::read(&config.ast_rule_dirs)
         }
     };
-    let digest = rules.as_ref().map(RuleFiles::digest);
-    let record_for =
-        |binary: &Path| LoadRecord::new(opts.load_records.as_deref()?, binary, digest.as_ref()?);
-    let (bin, source) = if let Some(binary) = &config.ast_binary {
-        (Some(PathBuf::from(binary)), "configured".into())
-    } else {
-        resolve_ast_grep_bin_inner(
-            repo_root,
-            opts.path_env.as_deref().map(OsStr::new),
-            // This executable completed a scan with the same rules before.
-            &|binary| record_for(binary).is_some_and(|record| record.exists()),
-        )
+    let record = match (&opts.rules, &rules) {
+        (RuleLoading::CompleteOnce(records), Some(rules)) => ast_grep
+            .version
+            .or_else(|| reported_version(&ast_grep.path, repo_root))
+            .and_then(|version| {
+                LoadRecord::new(records, &ast_grep.path, &version, &rules.digest())
+            }),
+        _ => None,
     };
-    let Some(bin) = bin else {
-        return failed(MISSING_BIN_MSG.to_string());
-    };
-    let record = record_for(&bin);
     let scan = ScanRun {
-        bin: &bin,
+        bin: &ast_grep.path,
         repo_root,
         targets: &targets,
         threads: config.checker_concurrency,
@@ -384,14 +395,14 @@ fn run_ast_grep_scan_in(
             let complete = result.available
                 && result.errors.is_empty()
                 && loaded_rules(&result.inspection) == Some(rules.files().len());
-            // The record is about the files ast-grep loaded, not about an older reading.
+            // The record is about the files ast-grep loaded, so nothing may have written them.
             if complete && RuleFiles::read(&config.ast_rule_dirs).as_ref() == Some(rules) {
                 record.write();
             }
         }
         result
     });
-    if source == "path" && result.available {
+    if ast_grep.source == "path" && result.available {
         result.warnings.insert(
             0,
             "ast-grep executable was resolved from PATH; pin its version in CI setup".into(),
@@ -689,27 +700,7 @@ mod tests {
     #[test]
     fn resolve_none_when_absent() {
         let dir = TempDir::new().unwrap();
-        let (bin, source) =
-            resolve_ast_grep_bin_inner(dir.path(), Some(OsStr::new("/nonexistent")), &|_| true);
-        assert!(bin.is_none());
-        assert!(source.is_empty());
-    }
-
-    #[test]
-    fn a_path_candidate_has_to_run_unless_it_is_known_to() {
-        let dir = TempDir::new().unwrap();
-        let candidate = dir.path().join(if cfg!(windows) {
-            "ast-grep.exe"
-        } else {
-            "ast-grep"
-        });
-        fs::write(&candidate, "not an executable").unwrap();
-        let resolve = |known: bool| {
-            let path = Some(dir.path().as_os_str());
-            resolve_ast_grep_bin_inner(Path::new("/nonexistent"), path, &|_| known)
-        };
-        assert_eq!(resolve(false), (None, String::new()));
-        assert_eq!(resolve(true), (Some(candidate), "path".into()));
+        assert!(find_ast_grep(dir.path(), Some(OsStr::new("/nonexistent"))).is_none());
     }
 
     #[test]
@@ -1008,7 +999,7 @@ mod tests {
         }
         let mut config = crate::config::resolve_config_text_at("", root, root).unwrap();
         config.ast_rule_dirs = vec![root.join("rules").to_string_lossy().into_owned()];
-        config.ast_binary = Some("/bin/sh".into());
+        config.ast_binary = Some("/bin/bash".into());
         (dir, config)
     }
 
@@ -1039,8 +1030,7 @@ mod tests {
             config,
             Some(&files),
             &AstGrepScanOpts {
-                rules: RuleLoading::CompleteOnce,
-                load_records: Some(dir.path().join("records")),
+                rules: RuleLoading::CompleteOnce(dir.path().join("records")),
                 ..Default::default()
             },
         );

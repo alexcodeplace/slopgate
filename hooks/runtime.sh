@@ -55,8 +55,9 @@ slopgate_payload_commits() {
   local member='"tool_input"[[:space:]]*:[[:space:]]*\{[[:space:]]*"command"[[:space:]]*:[[:space:]]*"'
   local inside='^([^"\\]|\\.)*' space=' |\\[trf]' head="${PAYLOAD:0:4096}" text
   local commits="${inside}git($space)+commit"
-  # Other escapes and characters outside ASCII can be white space too.
-  local may_commit="${inside}git($space|\\\\u[0-9a-fA-F]{4}|[^ -~])+commit"
+  # Other escapes and characters outside ASCII can be white space too, and an escaped
+  # letter, which no JSON writer produces, could belong to one of the words.
+  local may_commit="${inside}(git($space|\\\\u[0-9a-fA-F]{4}|[^ -~])+commit|\\\\u00[4-7])"
   [[ "$head" =~ $before$member ]] || return 2
   text="${PAYLOAD:${#BASH_REMATCH[0]}}"
   ((${#text} <= 65536)) || return 2

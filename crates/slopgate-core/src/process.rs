@@ -23,22 +23,23 @@ pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
 
+/// Output is text, except from [`run_tool_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolOut {
+pub struct ToolOut<Stdout = String> {
     /// True only when execution and capture completed. Interpret `status`
     /// separately: an ordinary nonzero exit is not necessarily infrastructure.
     pub ok: bool,
     pub error: Option<String>,
-    pub stdout: String,
+    pub stdout: Stdout,
     pub stderr: String,
     pub status: Option<i32>,
 }
 
-fn failed(error: impl ToString) -> ToolOut {
+fn failed<Stdout: Default>(error: impl ToString) -> ToolOut<Stdout> {
     ToolOut {
         ok: false,
         error: Some(error.to_string()),
-        stdout: String::new(),
+        stdout: Stdout::default(),
         stderr: String::new(),
         status: None,
     }
@@ -56,6 +57,28 @@ pub fn run_tool_with_input(
     input: Option<&[u8]>,
     max_output_bytes: usize,
 ) -> ToolOut {
+    let output = run_tool_bytes(bin, args, cwd, timeout_ms, input, max_output_bytes);
+    match text(output.stdout) {
+        Ok(stdout) => ToolOut {
+            ok: output.ok,
+            error: output.error,
+            stdout,
+            stderr: output.stderr,
+            status: output.status,
+        },
+        Err(error) => failed(format!("process {}: {error}", bin.display())),
+    }
+}
+
+/// Like [`run_tool_with_input`], for output that may hold names in another encoding.
+pub fn run_tool_bytes(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout_ms: Option<u64>,
+    input: Option<&[u8]>,
+    max_output_bytes: usize,
+) -> ToolOut<Vec<u8>> {
     #[cfg(windows)]
     if bin
         .extension()
@@ -93,11 +116,15 @@ pub fn run_tool_with_input(
     }
 }
 
-fn capture(file: &mut File, cap: usize) -> std::io::Result<String> {
+fn capture(file: &mut File, cap: usize) -> std::io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.take(cap as u64).read_to_end(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|error| {
+    Ok(bytes)
+}
+
+fn text(output: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(output).map_err(|error| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("non-UTF-8 tool output: {error}"),
@@ -168,7 +195,7 @@ fn execute(
     input: Option<&[u8]>,
     cap: usize,
     environment: &std::collections::BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>>,
-) -> std::io::Result<ToolOut> {
+) -> std::io::Result<ToolOut<Vec<u8>>> {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
@@ -331,7 +358,7 @@ fn execute(
     }
     let stdout = capture(&mut stdout_file, cap)?;
     let remaining = cap.saturating_sub(stdout.len());
-    let stderr = capture(&mut stderr_file, remaining)?;
+    let stderr = text(capture(&mut stderr_file, remaining)?)?;
     Ok(ToolOut {
         ok: error.is_none(),
         error,
@@ -450,7 +477,7 @@ impl BoundedCommand {
         };
         Ok(std::process::Output {
             status,
-            stdout: output.stdout.into_bytes(),
+            stdout: text(output.stdout)?.into_bytes(),
             stderr: output.stderr.into_bytes(),
         })
     }
@@ -532,6 +559,18 @@ mod tests {
         assert!(!result.ok);
         assert!(result.error.unwrap().contains("output exceeds"));
         assert!(result.stdout.len() + result.stderr.len() <= 2048);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_caller_that_asks_for_bytes_gets_output_in_another_encoding() {
+        let result = shell("printf 'caf\\351'", 1000, 1024);
+        assert!(!result.ok && result.stdout.is_empty(), "{result:?}");
+        assert!(result.error.unwrap().contains("non-UTF-8 tool output"));
+        let args = ["-c", "printf 'caf\\351'"];
+        let result = run_tool_bytes(Path::new("sh"), &args, None, Some(1000), None, 1024);
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.stdout, b"caf\xe9");
     }
 
     #[cfg(unix)]
