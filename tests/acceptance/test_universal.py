@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -345,10 +346,7 @@ class GateAcceptance(unittest.TestCase):
                 self.assertEqual(ids, sorted(ids))
 
     def test_real_ast_rules_apply_outside_typescript_and_valid_fixture_is_clean(self) -> None:
-        if shutil.which("ast-grep") is None:
-            if REQUIRE_COMPILERS:
-                self.fail("required ast-grep test binary was not provisioned")
-            self.skipTest("ast-grep not provisioned")
+        self.require_ast_grep()
         self.write(".slopgate/rules/no-print.yml", 'id: project-no-print\nlanguage: Python\nrule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n')
         self.config('astRules="./rules"\n', native_ast=True)
         self.write("src/valid.py", "value = 1\n")
@@ -358,6 +356,109 @@ class GateAcceptance(unittest.TestCase):
         data = self.scan(1, tier="fast")
         matching = [finding for finding in data["violations"] if finding["id"] == "project-no-print"]
         self.assertEqual([(finding["file"], finding["line"]) for finding in matching], [("src/invalid.py", 1)])
+
+    @unittest.skipIf(os.name == "nt", "the agent hooks are POSIX shell scripts")
+    def test_agent_hook_decisions(self) -> None:
+        result = execute(["bash", str(REPOSITORY / "hooks/test-hooks-decisions.sh")], self.root, 120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def require_ast_grep(self) -> None:
+        if shutil.which("ast-grep") is None:
+            if REQUIRE_COMPILERS:
+                self.fail("required ast-grep test binary was not provisioned")
+            self.skipTest("ast-grep not provisioned")
+
+    def test_file_scan_reports_the_structural_findings_of_the_full_scan(self) -> None:
+        self.require_ast_grep()
+        scopes = {
+            "everywhere": "",
+            "package": "files:\n  - 'src/pkg/**'\n",
+            "one-star": "files: ['src/*_view.py']\n",
+            "elsewhere": "files:\n  - lib/**\n",
+            "not-tests": "ignores:\n  - '**/test_*.py'\n",
+            "braces": "files: ['src/{pkg,other}/*.py']\n",
+            "marked": "files:\n- src/other/a.py # one file\n",
+        }
+        for identifier, scope in scopes.items():
+            self.write(f".slopgate/rules/{identifier}.yml", f"id: {identifier}\nlanguage: Python\n{scope}rule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        expected = {
+            "src/a.py": {"everywhere", "not-tests"},
+            "src/pkg/a.py": {"everywhere", "package", "not-tests", "braces"},
+            "src/pkg/test_a.py": {"everywhere", "package", "braces"},
+            "src/deep/er/list_view.py": {"everywhere", "one-star", "not-tests"},
+            "src/other/a.py": {"everywhere", "not-tests", "braces", "marked"},
+        }
+        for name in expected:
+            self.write(name, "value = 1\nprint('bad')\n")
+        full = {(finding["id"], finding["file"], finding["line"]) for finding in self.scan(1, tier="fast")["violations"]}
+        self.assertEqual(full, {(identifier, name, 2) for name, identifiers in expected.items() for identifier in identifiers})
+        for name in expected:
+            with self.subTest(name=name):
+                report = re.sub(r"\x1b\[[0-9;]*m", "", self.gate("--file", name, expected=1).stderr)
+                reported = {(identifier, file, int(line)) for identifier, file, line in re.findall(r"^\[HIGH\] (\S+) (\S+):(\d+)$", report, re.MULTILINE)}
+                self.assertEqual(reported, {finding for finding in full if finding[1] == name})
+
+    def path_rule(self, name: str, identifier: str, glob: str) -> None:
+        self.write(f".slopgate/rules/{name}.yml", f"id: {identifier}\nlanguage: Python\nfiles: ['{glob}']\nrule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n")
+
+    def test_file_scan_matches_path_lists_against_a_linked_path_as_given(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("near", "near", "src/**")
+        self.path_rule("real", "real", "packages/**")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("packages/shared/a.py", "print('bad')\n")
+        self.write("src/clean.py", "value = 1\n")
+        try:
+            os.symlink(os.path.join("..", "packages", "shared"), self.root / "src/shared", target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+        report = self.gate("--file", "src/shared/a.py", expected=1).stderr
+        self.assertIn("near", report)
+        self.assertNotIn("real", report)
+
+    def test_file_scan_reports_unused_suppressions_whatever_rules_apply(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("near", "near", "src/**")
+        self.path_rule("far", "far", "lib/**")
+        self.config('astRules="./rules"\n[gate]\nfile = ["critical", "high", "medium"]\n', native_ast=True, roots=["src", "tools"])
+        for name in ("src/a.py", "tools/a.py"):
+            self.write(name, "# ast-grep-ignore\nvalue = 1\n")
+            self.assertIn("unused-suppression", self.gate("--file", name, expected=1).stderr)
+        self.write("tools/a.py", "value = 1\n")
+        self.gate("--file", "tools/a.py", expected=0)
+
+    def test_file_scan_loads_rule_files_unchanged(self) -> None:
+        self.require_ast_grep()
+        # Without an identifier a rule is named after its file, and a line break added to
+        # the end of this one would become part of the expression.
+        self.write(".slopgate/rules/no-print.yml", "language: Python\nseverity: error\nmessage: Use approved logging.\nrule:\n  kind: identifier\n  regex: |\n    ^print$")
+        self.path_rule("other", "other", "src/**")
+        self.write("src/a.py", "print\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.assertIn("no-print", self.gate("--file", "src/a.py", expected=1).stderr)
+        self.config('astRules="./rules"\nastDisable=["no-print"]\n', native_ast=True)
+        self.gate("--file", "src/a.py", expected=0)
+
+    def test_duplicate_structural_rules_fail_the_scan_of_a_file_both_cover(self) -> None:
+        self.require_ast_grep()
+        self.path_rule("one", "same", "src/**")
+        self.path_rule("two", "same", "**/*.py")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/a.py", "value = 1\n")
+        self.assertIn("Duplicate rule id", self.gate("--file", "src/a.py", expected=2).stderr)
+
+    def test_broken_structural_rule_fails_every_scan_it_can_affect(self) -> None:
+        self.require_ast_grep()
+        self.write(".slopgate/rules/broken.yml", "id: broken\nlanguage: Python\nfiles: ['src/pkg/**']\nrule:\n  kind: no_such_kind\n")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/pkg/a.py", "value = 1\n")
+        self.write("src/b.py", "value = 1\n")
+        self.assertIn("broken.yml", self.gate("--file", "src/pkg/a.py", expected=2).stderr)
+        self.gate("--file", "src/b.py", expected=0)
+        self.scan(2, tier="fast")
+        self.git("add", ".")
+        self.gate("--staged", expected=2)
 
     def test_linked_worktree_uses_its_own_root(self) -> None:
         self.add_regex()

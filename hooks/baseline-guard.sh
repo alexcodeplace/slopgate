@@ -4,12 +4,14 @@
 # The common call carries no such substring, so a pure-bash check answers it without a
 # runtime start (measured: ~67ms runtime boot -> ~5ms). Payload with the literal falls
 # through to the real guard, verdict semantics unchanged.
-payload=""; IFS= read -rd '' payload || true
-case "$payload" in
+HERE="${BASH_SOURCE[0]%/*}"
+[ -d "$HERE" ] || HERE=.
+. "$HERE/payload.sh"
+slopgate_read_payload
+case "$PAYLOAD" in
   *slopgate*) ;;
   *) exit 0 ;;
 esac
-HERE="${BASH_SOURCE[0]%/*}"
 . "$HERE/runtime.sh"
 RUNTIME="$(slopgate_runtime_or_warn baseline-guard)" || exit 0
-printf '%s' "$payload" | "$RUNTIME" "$HERE/baseline-guard.mjs"
+printf '%s' "$PAYLOAD" | "$RUNTIME" "$HERE/baseline-guard.mjs"

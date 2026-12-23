@@ -180,8 +180,21 @@ fn ux_ast_all_ids() -> HashSet<String> {
         .collect()
 }
 
+/// How far a text rule's expression is checked while the configuration loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleCheck {
+    /// Build the engine, as every command except a single-file scan does.
+    Compile,
+    /// Parse the expression only. The scanner builds the rules that file needs.
+    Syntax,
+}
+
 /// Validate a pattern's required fields and regex compile-ability.
 pub fn validate_pattern(p: &Pattern) -> Result<(), String> {
+    check_pattern(p, RuleCheck::Compile)
+}
+
+fn check_pattern(p: &Pattern, check: RuleCheck) -> Result<(), String> {
     for (k, v) in [
         ("id", p.id.as_str()),
         ("severity", p.severity.as_str()),
@@ -201,7 +214,13 @@ pub fn validate_pattern(p: &Pattern) -> Result<(), String> {
     ) {
         return Err(format!("slopgate: invalid severity for rule {}", p.id));
     }
-    validate_pattern_str(&p.pattern, p.flags.as_deref())
+    match check {
+        RuleCheck::Compile => validate_pattern_str(&p.pattern, p.flags.as_deref()),
+        RuleCheck::Syntax => {
+            crate::regex_engine::check_syntax(&p.pattern, p.flags.as_deref().unwrap_or(""))
+                .map_err(|e| format!("slopgate: bad regex: {e}"))
+        }
+    }
 }
 
 /// Validate a raw regex pattern + optional flags by compiling it through the SAME
@@ -219,6 +238,7 @@ fn resolve_inner(
     raw: RawConfig,
     config_dir: PathBuf,
     repo_root: PathBuf,
+    check: RuleCheck,
 ) -> Result<ResolvedConfig, String> {
     let baseline_packs = packs::baseline_packs();
     let stack_packs = packs::stack_packs();
@@ -239,7 +259,7 @@ fn resolve_inner(
             ));
         };
         for p in pack {
-            validate_pattern(p).map_err(|e| format!("{e} (from baseline:{name})"))?;
+            check_pattern(p, check).map_err(|e| format!("{e} (from baseline:{name})"))?;
             patterns.push(p.clone());
         }
     }
@@ -257,7 +277,7 @@ fn resolve_inner(
             ));
         };
         for p in pack {
-            validate_pattern(p).map_err(|e| format!("{e} (from stack:{name})"))?;
+            check_pattern(p, check).map_err(|e| format!("{e} (from stack:{name})"))?;
             patterns.push(p.clone());
         }
     }
@@ -268,7 +288,7 @@ fn resolve_inner(
         let pack = packs::load_project_pack(&abs)?;
         for (pack_name, patterns_in) in &pack {
             for p in patterns_in {
-                validate_pattern(p)
+                check_pattern(p, check)
                     .map_err(|e| format!("{e} (from project:{pack_name} in {})", abs.display()))?;
                 project_rule_ids.insert(p.id.clone());
                 patterns.push(p.clone());
@@ -310,7 +330,7 @@ fn resolve_inner(
         for p in &pack.regex {
             let mut overridden = p.clone();
             overridden.severity = sev.clone();
-            validate_pattern(&overridden).map_err(|e| format!("{e} (from ux:{key})"))?;
+            check_pattern(&overridden, check).map_err(|e| format!("{e} (from ux:{key})"))?;
             patterns.push(overridden);
         }
         for id in &pack.ast_ids {
@@ -469,6 +489,16 @@ fn resolve_inner(
 
 /// Resolve a TOML config file at `path` into a fully expanded `ResolvedConfig`.
 pub fn resolve_config(path: &str) -> Result<ResolvedConfig, String> {
+    resolve_config_checked(path, RuleCheck::Compile)
+}
+
+/// Resolve a configuration for scanning one file. Rule expressions are parsed but
+/// not compiled, because the scan compiles the ones that can apply to the file.
+pub fn resolve_config_for_file(path: &str) -> Result<ResolvedConfig, String> {
+    resolve_config_checked(path, RuleCheck::Syntax)
+}
+
+fn resolve_config_checked(path: &str, check: RuleCheck) -> Result<ResolvedConfig, String> {
     let abs_config = {
         let p = Path::new(path);
         if p.is_absolute() {
@@ -492,7 +522,7 @@ pub fn resolve_config(path: &str) -> Result<ResolvedConfig, String> {
         .map_err(|e| format!("slopgate: read config {}: {e}", abs_config.display()))?;
 
     let raw: RawConfig = toml::from_str(&contents).map_err(|error| format!("slopgate: parse config {}: {error}. The configuration must be TOML; use explicit init/migration for legacy formats.", abs_config.display()))?;
-    resolve_inner(raw, config_dir, repo_root)
+    resolve_inner(raw, config_dir, repo_root, check)
 }
 
 /// Resolve inline TOML (unit tests). Uses `.` as `config_dir` and git/cwd for `repo_root`.
@@ -501,7 +531,7 @@ pub fn resolve_config_str(toml_src: &str) -> Result<ResolvedConfig, String> {
     let repo_root = repository_root(&config_dir)?;
     let raw: RawConfig =
         toml::from_str(toml_src).map_err(|e| format!("slopgate: parse config: {e}"))?;
-    resolve_inner(raw, config_dir, repo_root)
+    resolve_inner(raw, config_dir, repo_root, RuleCheck::Compile)
 }
 
 impl crate::stats::store::ProjectStatsConfig for ResolvedConfig {
@@ -518,7 +548,12 @@ pub fn resolve_config_text_at(
 ) -> Result<ResolvedConfig, String> {
     let raw: RawConfig =
         toml::from_str(contents).map_err(|error| format!("slopgate: parse config: {error}"))?;
-    resolve_inner(raw, config_dir.to_path_buf(), repo_root.to_path_buf())
+    resolve_inner(
+        raw,
+        config_dir.to_path_buf(),
+        repo_root.to_path_buf(),
+        RuleCheck::Compile,
+    )
 }
 
 #[cfg(test)]
@@ -537,6 +572,26 @@ mod tests {
     fn validate_pattern_rejects_bad_regex() {
         assert!(validate_pattern_str("a(b", Some("")).is_err());
         assert!(validate_pattern_str(r"\d+", Some("i")).is_ok());
+    }
+
+    #[test]
+    fn a_file_scan_configuration_differs_only_in_when_rules_are_compiled() {
+        assert_eq!(
+            resolve_config_for_file(&cfg_path()),
+            resolve_config(&cfg_path())
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "rules = [\"./rules.json\"]\n").unwrap();
+        for (pattern, complete, file) in [("[z-a]", false, true), ("(", false, false)] {
+            let rule = serde_json::json!({"project": [
+                {"id": "r", "severity": "high", "pattern": pattern, "resolution": "fix"}
+            ]});
+            fs::write(dir.path().join("rules.json"), rule.to_string()).unwrap();
+            let path = path.to_string_lossy();
+            assert_eq!(resolve_config(&path).is_ok(), complete, "{pattern}");
+            assert_eq!(resolve_config_for_file(&path).is_ok(), file, "{pattern}");
+        }
     }
 
     #[test]

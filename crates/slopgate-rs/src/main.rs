@@ -6,7 +6,7 @@ use slopgate_adapters::audit::run::run_audit;
 use slopgate_adapters::checkers::index::CHECKERS;
 use slopgate_adapters::init::run::{engine_root, run_init_io};
 use slopgate_adapters::selftest::run_self_test;
-use slopgate_core::config::resolve_config;
+use slopgate_core::config::{resolve_config, resolve_config_for_file, ResolvedConfig};
 use slopgate_core::gate::{run_gate, snapshot_violations, Mode, Tier};
 use slopgate_core::harvest::{check as check_harvest, record as record_defect, DefectRecord};
 use slopgate_core::help::HELP_TEXT;
@@ -147,11 +147,19 @@ fn parse_rows(values: &[Value]) -> Vec<Row> {
 }
 
 enum ConfigResult {
-    Ok(Box<slopgate_core::config::ResolvedConfig>),
+    Ok(Box<ResolvedConfig>),
     Exit(i32),
 }
 
 fn require_config(args: &[String], stderr: &mut dyn Write) -> ConfigResult {
+    require_config_with(args, stderr, resolve_config)
+}
+
+fn require_config_with(
+    args: &[String],
+    stderr: &mut dyn Write,
+    resolve: fn(&str) -> Result<ResolvedConfig, String>,
+) -> ConfigResult {
     let Some(config_path) = val_of(args, "--config") else {
         write_slopgate_err(
             stderr,
@@ -159,7 +167,7 @@ fn require_config(args: &[String], stderr: &mut dyn Write) -> ConfigResult {
         );
         return ConfigResult::Exit(2);
     };
-    match resolve_config(config_path) {
+    match resolve(config_path) {
         Ok(config) => match slopgate_core::gate::validate_registry(&config, CHECKERS) {
             Ok(()) => ConfigResult::Ok(Box::new(config)),
             Err(errors) => {
@@ -681,7 +689,13 @@ fn dispatch(
         }
     }
 
-    let config = match require_config(args, stderr) {
+    // Argument validation admits exactly one scan mode, so `--file` stands alone here.
+    let resolve = if has(args, "--file") {
+        resolve_config_for_file
+    } else {
+        resolve_config
+    };
+    let config = match require_config_with(args, stderr, resolve) {
         ConfigResult::Ok(c) => c,
         ConfigResult::Exit(code) => return Ok(code),
     };

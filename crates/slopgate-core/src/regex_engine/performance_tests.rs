@@ -384,6 +384,69 @@ fn alternation_prefilter_never_rejects_a_matching_line() {
     }
 }
 
+/// The proof comes from another parser than the matching engine, so every combination
+/// of constructs that the two could read differently has to keep its matches.
+#[test]
+fn a_proof_never_contradicts_the_engine_that_matches() {
+    let parts = [
+        "foo", "(bar", "(?:foo", ")", "|", "+", "?", "{2}", "{0,1}", "{ 2 }", "(?i)", "(?-i)",
+        "(?x) ", "\\{", "[{]",
+    ];
+    let texts = [
+        "",
+        "foo",
+        "bar",
+        "FOO",
+        "fooBAR",
+        "foobar",
+        "foofoo",
+        "foobarfoo",
+        "barbarbar",
+        "BARfoo",
+        "foo foo",
+        "fo",
+        "ba",
+        "{",
+        "foo{",
+    ];
+    let mut proven = 0;
+    let mut check = |pattern: &str| {
+        let Ok(matcher) = compile_matcher(pattern, "") else {
+            return;
+        };
+        proven += usize::from(!matcher.may_match_file("unrelated"));
+        for text in texts {
+            if let Ok(true) = matcher.is_match(text) {
+                assert!(matcher.may_match_file(text), "{pattern} rejects {text:?}");
+            }
+        }
+    };
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                check(&format!("{a}{b}{c}"));
+                check(&format!("{a}{b}{c})foo"));
+            }
+        }
+    }
+    for pattern in [
+        "(?i)(foo(?-i)Bar)foo",
+        "((?x) f o o )bar",
+        "(?:foo){2}{0}",
+        "(?:(?:foobar){1}{0}x|baz)",
+        "[]{]foo{2}{3}",
+    ] {
+        check(pattern);
+        assert!(!parsers_agree(pattern), "{pattern}");
+    }
+    assert!(proven > 100, "only {proven} expressions carried a proof");
+    let shipped = every_shipped_pattern();
+    let read_alike = shipped
+        .iter()
+        .filter(|rule| parsers_agree(&normalized_pattern(&rule.pattern, "").unwrap()));
+    assert_eq!(read_alike.count(), shipped.len());
+}
+
 #[test]
 fn overwide_or_partly_unproven_alternations_carry_no_proof() {
     let wide: Vec<String> = (0..=MAX_CLAUSE_ALTERNATIVES)
@@ -392,5 +455,94 @@ fn overwide_or_partly_unproven_alternations_carry_no_proof() {
     for pattern in [wide.join("|"), "foo|[a-z]+".into(), "foo|".into()] {
         let matcher = compile_matcher(&pattern, "").unwrap();
         assert!(matcher.may_match_file("ordinary text"), "{pattern}");
+    }
+}
+
+fn every_shipped_pattern() -> Vec<Pattern> {
+    let mut patterns: Vec<Pattern> = crate::rules::packs::baseline_packs()
+        .into_values()
+        .flatten()
+        .collect();
+    patterns.extend(crate::rules::packs::stack_packs().into_values().flatten());
+    patterns.extend(
+        crate::rules::packs::ux_packs()
+            .into_values()
+            .flat_map(|pack| pack.regex),
+    );
+    patterns.retain(|pattern| pattern.min_files.unwrap_or(1) == 1);
+    patterns
+}
+
+/// Building engines on demand must not change what a scan of one file reports.
+#[test]
+fn single_file_scans_equal_complete_scans_for_shipped_rules() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::resolve_config_str("").unwrap();
+    config.repo_root = directory.path().to_string_lossy().into_owned();
+    let files = [
+        "src/a.test.ts",
+        "src/components/View.tsx",
+        "tokens/colors.css",
+    ]
+    .map(String::from);
+    for file in &files {
+        std::fs::create_dir_all(directory.path().join(file).parent().unwrap()).unwrap();
+    }
+    let patterns = every_shipped_pattern();
+    let (total, mut matched) = (patterns.len(), 0);
+    for pattern in patterns {
+        let text: Vec<&str> = pattern
+            .canary
+            .iter()
+            .chain(pattern.negative_canary.iter().flatten())
+            .map(String::as_str)
+            .collect();
+        for file in &files {
+            std::fs::write(directory.path().join(file), text.join("\n")).unwrap();
+        }
+        config.patterns = vec![pattern];
+        let complete = scan_regex_checked(&config, &files, false).unwrap();
+        let single: Vec<Violation> = files
+            .iter()
+            .flat_map(|file| scan_regex_checked(&config, std::slice::from_ref(file), true).unwrap())
+            .collect();
+        assert_eq!(single, complete, "rule {}", config.patterns[0].id);
+        matched += usize::from(!complete.is_empty());
+    }
+    assert!(
+        matched * 2 > total,
+        "only {matched} of {total} rules matched"
+    );
+}
+
+/// `[z-a]` parses but does not build. A single-file scan reports it when the rule
+/// covers the file; every other scan reports it regardless.
+#[test]
+fn single_file_scans_report_unbuildable_rules_that_cover_the_file() {
+    let directory = tempfile::TempDir::new().unwrap();
+    std::fs::write(directory.path().join("input.data"), "text\n").unwrap();
+    let mut config = crate::config::resolve_config_str("").unwrap();
+    config.repo_root = directory.path().to_string_lossy().into_owned();
+    let mut rule = every_shipped_pattern().remove(0);
+    rule.id = "project/broken".into();
+    rule.pattern = "[z-a]".into();
+    rule.exclude_globs = None;
+    assert!(check_syntax(&rule.pattern, "").is_ok());
+    for (include, single_fails) in [
+        (None, true),
+        (Some("*.data"), true),
+        (Some("lib/**"), false),
+    ] {
+        rule.include_globs = include.map(|glob| vec![glob.to_string()]);
+        config.patterns = vec![rule.clone()];
+        let files = ["input.data".to_string()];
+        let single = scan_regex_checked(&config, &files, true);
+        assert_eq!(single.is_err(), single_fails, "{include:?}: {single:?}");
+        if let Err(errors) = single {
+            assert!(errors[0].starts_with("rule project/broken: "), "{errors:?}");
+        }
+        assert!(scan_regex_checked(&config, &files, false).is_err());
+        assert!(scan_regex_checked(&config, &[], true).is_ok());
+        assert!(scan_regex_checked(&config, &[], false).is_err());
     }
 }
