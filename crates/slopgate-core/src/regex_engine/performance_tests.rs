@@ -473,14 +473,17 @@ fn every_shipped_pattern() -> Vec<Pattern> {
     patterns
 }
 
-/// Building engines on demand must not change what a scan of one file reports.
+/// Building engines on demand must not change what a scan reports. The oracle builds the
+/// engine first, uses no proof and searches every line of every covered file.
 #[test]
-fn single_file_scans_equal_complete_scans_for_shipped_rules() {
+fn scans_equal_a_plain_line_search_for_shipped_rules() {
     let directory = tempfile::TempDir::new().unwrap();
     let mut config = crate::config::resolve_config_str("").unwrap();
     config.repo_root = directory.path().to_string_lossy().into_owned();
+    // The proof rejects Plain.tsx before another file needs the same rule.
     let files = [
         "src/a.test.ts",
+        "src/components/Plain.tsx",
         "src/components/View.tsx",
         "tokens/colors.css",
     ]
@@ -488,26 +491,51 @@ fn single_file_scans_equal_complete_scans_for_shipped_rules() {
     for file in &files {
         std::fs::create_dir_all(directory.path().join(file).parent().unwrap()).unwrap();
     }
+    std::fs::write(directory.path().join(&files[1]), "1\n").unwrap();
     let patterns = every_shipped_pattern();
     let (total, mut matched) = (patterns.len(), 0);
     for pattern in patterns {
-        let text: Vec<&str> = pattern
-            .canary
-            .iter()
+        let canaries = pattern.canary.iter();
+        let text: Vec<String> = canaries
             .chain(pattern.negative_canary.iter().flatten())
-            .map(String::as_str)
+            .cloned()
             .collect();
-        for file in &files {
-            std::fs::write(directory.path().join(file), text.join("\n")).unwrap();
+        let text = text.join("\n");
+        let engine =
+            compile_matcher(&pattern.pattern, pattern.flags.as_deref().unwrap_or("")).unwrap();
+        let globs = |globs: &Option<Vec<String>>| {
+            CompiledGlobs::new(globs.as_deref().unwrap_or(&[])).unwrap()
+        };
+        let (include, exclude) = (globs(&pattern.include_globs), globs(&pattern.exclude_globs));
+        let mut expected = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let contents = if index == 1 { "1\n" } else { text.as_str() };
+            std::fs::write(directory.path().join(file), contents).unwrap();
+            let covered = (index != 0 || pattern.scan_test_files.unwrap_or(false))
+                && (include.is_empty() || include.is_match(file))
+                && !exclude.is_match(file);
+            for (line, content) in contents.split('\n').enumerate() {
+                if covered && engine.is_match(content).unwrap() {
+                    expected.push((file.clone(), line as u32 + 1));
+                }
+            }
         }
+        let id = pattern.id.clone();
         config.patterns = vec![pattern];
-        let complete = scan_regex_checked(&config, &files, false).unwrap();
-        let single: Vec<Violation> = files
+        let found = |files: &[String], file_mode| -> Vec<(String, u32)> {
+            let findings = scan_regex_checked(&config, files, file_mode).unwrap();
+            findings
+                .into_iter()
+                .map(|found| (found.file, found.line))
+                .collect()
+        };
+        assert_eq!(found(&files, false), expected, "rule {id}");
+        let single: Vec<_> = files
             .iter()
-            .flat_map(|file| scan_regex_checked(&config, std::slice::from_ref(file), true).unwrap())
+            .flat_map(|file| found(std::slice::from_ref(file), true))
             .collect();
-        assert_eq!(single, complete, "rule {}", config.patterns[0].id);
-        matched += usize::from(!complete.is_empty());
+        assert_eq!(single, expected, "rule {id}");
+        matched += usize::from(!expected.is_empty());
     }
     assert!(
         matched * 2 > total,
@@ -515,10 +543,10 @@ fn single_file_scans_equal_complete_scans_for_shipped_rules() {
     );
 }
 
-/// `[z-a]` parses but does not build. A single-file scan reports it when the rule
-/// covers the file; every other scan reports it regardless.
+/// `[z-a]` parses but does not build. A scan reports it when the rule covers a file.
+/// Loading the configuration reports it regardless, except before a single-file scan.
 #[test]
-fn single_file_scans_report_unbuildable_rules_that_cover_the_file() {
+fn scans_report_unbuildable_rules_that_cover_a_file() {
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(directory.path().join("input.data"), "text\n").unwrap();
     let mut config = crate::config::resolve_config_str("").unwrap();
@@ -528,7 +556,7 @@ fn single_file_scans_report_unbuildable_rules_that_cover_the_file() {
     rule.pattern = "[z-a]".into();
     rule.exclude_globs = None;
     assert!(check_syntax(&rule.pattern, "").is_ok());
-    for (include, single_fails) in [
+    for (include, fails) in [
         (None, true),
         (Some("*.data"), true),
         (Some("lib/**"), false),
@@ -536,13 +564,13 @@ fn single_file_scans_report_unbuildable_rules_that_cover_the_file() {
         rule.include_globs = include.map(|glob| vec![glob.to_string()]);
         config.patterns = vec![rule.clone()];
         let files = ["input.data".to_string()];
-        let single = scan_regex_checked(&config, &files, true);
-        assert_eq!(single.is_err(), single_fails, "{include:?}: {single:?}");
-        if let Err(errors) = single {
-            assert!(errors[0].starts_with("rule project/broken: "), "{errors:?}");
+        for file_mode in [true, false] {
+            let result = scan_regex_checked(&config, &files, file_mode);
+            assert_eq!(result.is_err(), fails, "{include:?}: {result:?}");
+            if let Err(errors) = result {
+                assert!(errors[0].starts_with("rule project/broken: "), "{errors:?}");
+            }
+            assert!(scan_regex_checked(&config, &[], file_mode).is_ok());
         }
-        assert!(scan_regex_checked(&config, &files, false).is_err());
-        assert!(scan_regex_checked(&config, &[], true).is_ok());
-        assert!(scan_regex_checked(&config, &[], false).is_err());
     }
 }

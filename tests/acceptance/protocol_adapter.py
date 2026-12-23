@@ -48,6 +48,8 @@ elif behavior == "location":
     response["violations"] = [{"id": "bad/line", "severity": "high", "category": "policy", "file": "src/source.data", "line": 999999, "text": "bad", "resolution": "fix"}]
 elif behavior == "severity":
     response["violations"] = [{"id": "bad/severity", "severity": "hgh", "category": "policy", "file": "src/source.data", "line": 1, "text": "bad", "resolution": "fix"}]
+elif behavior == "mutate-worktree":
+    Path("src/source.data").write_text("modified during checking\n", encoding="utf-8")
 elif behavior == "mutate-index":
     Path("src/source.data").write_text("modified and staged during checking\n", encoding="utf-8")
     subprocess.run(["git", "add", "src/source.data"], check=True, timeout=5)

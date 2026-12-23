@@ -185,7 +185,7 @@ fn ux_ast_all_ids() -> HashSet<String> {
 enum RuleCheck {
     /// Build the engine, as every command except a single-file scan does.
     Compile,
-    /// Parse the expression only. The scanner builds the rules that file needs.
+    /// Parse the expression only. The scan reports a rule it needs and cannot build.
     Syntax,
 }
 
@@ -234,6 +234,8 @@ pub fn validate_pattern_str(pattern: &str, flags: Option<&str>) -> Result<(), St
         .map_err(|e| format!("slopgate: bad regex: {e}"))
 }
 
+/// `check` concerns the project's own text rules. The built-in ones are part of this
+/// executable, and a test compiles every one of them.
 fn resolve_inner(
     raw: RawConfig,
     config_dir: PathBuf,
@@ -258,10 +260,7 @@ fn resolve_inner(
                     .join(", ")
             ));
         };
-        for p in pack {
-            check_pattern(p, check).map_err(|e| format!("{e} (from baseline:{name})"))?;
-            patterns.push(p.clone());
-        }
+        patterns.extend(pack.iter().cloned());
     }
 
     for name in &raw.stack {
@@ -276,10 +275,7 @@ fn resolve_inner(
                     .join(", ")
             ));
         };
-        for p in pack {
-            check_pattern(p, check).map_err(|e| format!("{e} (from stack:{name})"))?;
-            patterns.push(p.clone());
-        }
+        patterns.extend(pack.iter().cloned());
     }
 
     let mut project_rule_ids = HashSet::new();
@@ -330,7 +326,6 @@ fn resolve_inner(
         for p in &pack.regex {
             let mut overridden = p.clone();
             overridden.severity = sev.clone();
-            check_pattern(&overridden, check).map_err(|e| format!("{e} (from ux:{key})"))?;
             patterns.push(overridden);
         }
         for id in &pack.ast_ids {
@@ -572,6 +567,21 @@ mod tests {
     fn validate_pattern_rejects_bad_regex() {
         assert!(validate_pattern_str("a(b", Some("")).is_err());
         assert!(validate_pattern_str(r"\d+", Some("i")).is_ok());
+    }
+
+    #[test]
+    fn every_built_in_rule_is_valid() {
+        let ux = packs::ux_packs().into_values().flat_map(|pack| pack.regex);
+        let keyed = [packs::baseline_packs(), packs::stack_packs()];
+        let rules: Vec<Pattern> = keyed
+            .into_iter()
+            .flat_map(|packs| packs.into_values().flatten())
+            .chain(ux)
+            .collect();
+        assert!(rules.len() > 30, "only {} rules", rules.len());
+        for rule in rules {
+            assert_eq!(validate_pattern(&rule), Ok(()), "{}", rule.id);
+        }
     }
 
     #[test]

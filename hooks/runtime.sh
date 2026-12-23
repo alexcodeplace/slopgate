@@ -46,6 +46,26 @@ slopgate_payload_target() {
   case "$TARGET" in *//* | */./* | */../*) return 1 ;; esac
 }
 
+# Decides whether one line of tool_input.command has `git commit` with any white space between
+# the words. Returns 0 for yes, 1 for no, and 2 when only JSON.parse can tell. The command is
+# searched as JSON text, where a line break is \n and only a quote ends the string.
+slopgate_payload_commits() {
+  local LC_ALL=C
+  local before='^[[:space:]]*\{[^{}]*(\{[^{}"\\]*("[^{}"\\]*"[^{}"\\]*)*\}[^{}]*)*'
+  local member='"tool_input"[[:space:]]*:[[:space:]]*\{[[:space:]]*"command"[[:space:]]*:[[:space:]]*"'
+  local inside='^([^"\\]|\\.)*' space=' |\\[trf]' head="${PAYLOAD:0:4096}" text
+  local commits="${inside}git($space)+commit"
+  # Other escapes and characters outside ASCII can be white space too, and an escaped
+  # letter, which no JSON writer produces, could belong to one of the words.
+  local may_commit="${inside}(git($space|\\\\u[0-9a-fA-F]{4}|[^ -~])+commit|\\\\u00[4-7])"
+  [[ "$head" =~ $before$member ]] || return 2
+  text="${PAYLOAD:${#BASH_REMATCH[0]}}"
+  ((${#text} <= 65536)) || return 2
+  [[ "$text" =~ $commits ]] && return 0
+  [[ "$text" =~ $may_commit ]] && return 2
+  return 1
+}
+
 # Sets ROOT to the work tree of an absolute directory, as `git rev-parse --show-toplevel`
 # reports it. Returns 1 when there is none, and also when no parent directory has a slopgate
 # configuration: git names one of them, so its answer would change nothing.

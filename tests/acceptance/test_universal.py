@@ -26,8 +26,10 @@ TOOL_ROOT = Path(os.environ["SLOPGATE_TEST_TOOLS"]).resolve() if os.environ.get(
 REQUIRE_COMPILERS = os.environ.get("SLOPGATE_REQUIRE_COMPILERS") == "1"
 
 
-def execute(args: list[str], cwd: Path, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+def execute(args: list[str], cwd: Path, timeout: float = 20.0, home: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    if home is not None:
+        env["HOME"] = str(home)
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "SLOPGATE_PROGRESS"):
         env.pop(key, None)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -63,8 +65,8 @@ class GateAcceptance(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def gate(self, *args: str, expected: int, timeout: float = 20) -> subprocess.CompletedProcess[str]:
-        result = execute([str(BINARY), *args, "--config", str(self.root / ".slopgate/config.toml")], self.root, timeout)
+    def gate(self, *args: str, expected: int, timeout: float = 20, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+        result = execute([str(BINARY), *args, "--config", str(self.root / ".slopgate/config.toml")], self.root, timeout, home)
         self.assertEqual(result.returncode, expected, f"args={args}\nstdout={result.stdout}\nstderr={result.stderr}")
         return result
 
@@ -252,6 +254,60 @@ class GateAcceptance(unittest.TestCase):
         result = self.gate("--staged", expected=2)
         self.assertIn("tree changed", result.stderr)
 
+    @unittest.skipUnless(sys.platform == "linux", "other systems do not store such names")
+    def test_a_name_in_another_encoding_outside_the_scan_does_not_stop_a_commit_check(self) -> None:
+        self.add_regex()
+        old = os.fsdecode(b"docs/caf\xe9.txt")
+        (self.root / "docs").mkdir()
+        (self.root / old).write_text("text\n", encoding="utf-8")
+        self.write("src/accepted.data", "FORBIDDEN_TOKEN\n")
+        self.gate("baseline", expected=0)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--message", "base")
+        self.git("checkout", "--quiet", "-b", os.fsdecode(b"caf\xe9"))
+        for change in (["rm", "--quiet", old], ["mv", old, "docs/cafe.txt"]):
+            with self.subTest(change=change[0]):
+                self.git(*change)
+                self.gate("--staged", expected=0)
+                self.write("src/source.data", "FORBIDDEN_TOKEN\n")
+                self.git("add", ".")
+                self.assertIn("project/no-slop", self.gate("--staged", expected=1).stderr)
+                self.git("reset", "--quiet", "--hard")
+
+    def test_commit_check_neither_needs_nor_changes_the_index_lock(self) -> None:
+        self.add_regex()
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--message", "base")
+        self.write("src/source.data", "clean change\n")
+        self.git("add", ".")
+        # Git would store the new time of the unchanged file if it could take the lock.
+        os.utime(self.root / "src/source.data", (1, 1))
+        index, lock = self.root / ".git/index", self.root / ".git/index.lock"
+        before = index.read_bytes()
+        self.gate("--staged", expected=0)
+        self.assertFalse(lock.exists())
+        lock.write_bytes(b"")
+        self.gate("--staged", expected=0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_a_check_that_cannot_use_its_policy_files_says_so(self) -> None:
+        self.add_regex()
+        self.git("add", ".")
+        for name in ("suppressions", "baseline"):
+            with self.subTest(name=name):
+                broken = self.write(f".slopgate/{name}.json", "{")
+                self.assertIn(f"INCOMPLETE: invalid {name}", self.gate("--staged", expected=2).stderr)
+                broken.unlink()
+
+    def test_adapter_cannot_change_a_staged_file_while_claiming_success(self) -> None:
+        for behavior, message in (("mutate-index", "tree changed"), ("mutate-worktree", "staged inputs changed during execution")):
+            with self.subTest(behavior=behavior):
+                self.adapter(behavior)
+                self.write("src/source.data", "staged content\n")
+                self.git("add", ".")
+                self.assertIn(message, self.gate("--staged", expected=2).stderr)
+
     def test_timeout_output_flood_and_exited_parent_are_bounded(self) -> None:
         for behavior in ("sleep", "flood"):
             self.adapter(behavior, timeout_ms=150)
@@ -393,11 +449,38 @@ class GateAcceptance(unittest.TestCase):
             self.write(name, "value = 1\nprint('bad')\n")
         full = {(finding["id"], finding["file"], finding["line"]) for finding in self.scan(1, tier="fast")["violations"]}
         self.assertEqual(full, {(identifier, name, 2) for name, identifiers in expected.items() for identifier in identifiers})
+        alone = {}
         for name in expected:
             with self.subTest(name=name):
-                report = re.sub(r"\x1b\[[0-9;]*m", "", self.gate("--file", name, expected=1).stderr)
-                reported = {(identifier, file, int(line)) for identifier, file, line in re.findall(r"^\[HIGH\] (\S+) (\S+):(\d+)$", report, re.MULTILINE)}
-                self.assertEqual(reported, {finding for finding in full if finding[1] == name})
+                result = self.gate("--file", name, expected=1)
+                self.assertEqual(self.reported(result), {finding for finding in full if finding[1] == name})
+                alone[name] = self.loaded_rules(result)
+        # The first commit check loads every rule, the next ones only those their files need.
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--message", "base")
+        loaded = []
+        for names in (list(expected), ["src/pkg/test_a.py", "src/other/a.py"], ["src/pkg/test_a.py"]):
+            with self.subTest(names=names):
+                for name in names:
+                    self.write(name, "value = 2\nprint('bad')\n")
+                self.git("add", *names)
+                result = self.gate("--staged", expected=1, home=self.base / "home")
+                self.assertEqual(self.reported(result), {finding for finding in full if finding[1] in names})
+                loaded.append(self.loaded_rules(result))
+                self.git("reset", "--quiet", "--hard")
+        self.assertGreater(loaded[0], loaded[1])
+        self.assertGreater(loaded[1], max(alone["src/pkg/test_a.py"], alone["src/other/a.py"]))
+        self.assertEqual(loaded[2], alone["src/pkg/test_a.py"])
+
+    @staticmethod
+    def reported(result: subprocess.CompletedProcess[str]) -> set[tuple[str, str, int]]:
+        report = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
+        return {(identifier, file, int(line)) for identifier, file, line in re.findall(r"^\[HIGH\] (\S+) (\S+):(\d+)$", report, re.MULTILINE)}
+
+    def loaded_rules(self, result: subprocess.CompletedProcess[str]) -> int:
+        count = re.search(r"effectiveRuleCount=(\d+)", result.stderr)
+        self.assertIsNotNone(count, result.stderr)
+        return int(count[1])
 
     def path_rule(self, name: str, identifier: str, glob: str) -> None:
         self.write(f".slopgate/rules/{name}.yml", f"id: {identifier}\nlanguage: Python\nfiles: ['{glob}']\nrule:\n  pattern: print($$$ARGS)\nseverity: error\nmessage: Use approved logging.\n")
@@ -459,6 +542,26 @@ class GateAcceptance(unittest.TestCase):
         self.scan(2, tier="fast")
         self.git("add", ".")
         self.gate("--staged", expected=2)
+
+    def test_every_commit_check_reports_a_broken_rule_that_does_not_concern_the_commit(self) -> None:
+        self.require_ast_grep()
+        home = self.base / "home"
+        self.path_rule("near", "near", "src/**")
+        self.path_rule("far", "far", "lib/**")
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/a.py", "value = 1\n")
+        self.git("add", ".")
+        for _ in range(2):
+            self.gate("--staged", expected=0, home=home)
+        broken = self.root / ".slopgate/rules/far.yml"
+        working = broken.read_text(encoding="utf-8")
+        broken.write_text(working.replace("pattern: print($$$ARGS)", "kind: no_such_kind"), encoding="utf-8")
+        self.git("add", ".")
+        for _ in range(2):
+            self.assertIn("far.yml", self.gate("--staged", expected=2, home=home).stderr)
+        broken.write_text(working, encoding="utf-8")
+        self.git("add", ".")
+        self.gate("--staged", expected=0, home=home)
 
     def test_linked_worktree_uses_its_own_root(self) -> None:
         self.add_regex()
