@@ -5,7 +5,8 @@
 # Run: bash hooks/test-hooks-decisions.sh   (exit 0 = all pass)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SANDBOX="$(mktemp -d)"
+# git reports physical paths, and the temporary directory of a Mac is reached through a link.
+SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$SANDBOX"' EXIT
 export HOME="$SANDBOX"
 
@@ -91,6 +92,10 @@ echo ../.. > "$SITE/.git/worktrees/tree/commondir"; echo "gitdir: $SITE/.git/wor
 mkdir -p "$SITE/vendored/src" "$SITE/part/src" "$SITE/broken/src" "$SITE/broken/.git" "$SITE/.git/trees/one/src"
 for part in part broken .git/trees/one; do mkdir "$SITE/$part/.slopgate"; : > "$SITE/$part/.slopgate/config.toml"; done
 for repo in "$SITE/vendored" "$SITE/.git/trees/one"; do env -u GIT_DIR -u GIT_WORK_TREE git -C "$repo" init -q; done
+# The git directory of a submodule leads to a work tree that is not one of its parents.
+mkdir -p "$PLAIN/part/.slopgate" "$PLAIN/.git/modules"; : > "$PLAIN/part/.slopgate/config.toml"
+env -u GIT_DIR -u GIT_WORK_TREE git init -q --separate-git-dir "$PLAIN/.git/modules/part" "$PLAIN/part"
+git --git-dir="$PLAIN/.git/modules/part" config core.worktree ../../../part
 
 run_edit() { # payload -> OUT, RC, and the recorded engine calls
   : > "$CALLS"
@@ -155,7 +160,7 @@ unset ENGINE_RC
 # Every directory of these layouts gets the configuration that git's answer leads to.
 wrong=$(
   unset GIT_DIR GIT_WORK_TREE; . "$PKG/hooks/runtime.sh"
-  { find "$SITE" "$PLAIN" "$LOOSE" "$OTHER" -type d; echo "$SITE/linked"; } | grep -v '/objects/\|/refs/' |
+  { find "$SITE" "$PLAIN" "$LOOSE" "$OTHER" -type d; echo "$SITE/linked"; } | grep -vE '/(objects|refs)/' |
     while IFS= read -r dir; do
       expected="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)/.slopgate/config.toml"
       [ -f "$expected" ] || expected=none
@@ -205,6 +210,7 @@ commit_chk 0 "$PLAIN"    "a commit in a repository without a config"  'git commi
 commit_chk 0 "$LOOSE"    "a commit outside git"                       'git commit -m x'
 commit_chk 1 "$SITE/.git/trees/one" "a commit in a work tree below .git" 'git commit -m x'
 commit_chk 0 "$SITE/vendored" "a commit in a nested repository"       'git commit -m x'
+commit_chk 1 "$PLAIN/.git/modules/part" "a commit from a submodule's git directory" 'git commit -m x'
 
 echo "== session-start (0, records model, no crash) =="
 chk session-start.sh 0 "session-start records model"     '{"model":"opus","session_id":"s1","cwd":"'"$PWD"'"}'

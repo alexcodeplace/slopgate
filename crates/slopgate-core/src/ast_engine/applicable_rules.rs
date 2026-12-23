@@ -52,7 +52,7 @@ pub(super) fn select(directories: &[String], target: &str) -> Option<Selection> 
                 return None;
             }
             let extension = entry.path().extension().and_then(|value| value.to_str());
-            if entry.file_type().is_dir() || !matches!(extension, Some("yml" | "yaml")) {
+            if !entry.file_type().is_file() || !matches!(extension, Some("yml" | "yaml")) {
                 continue;
             }
             let text = fs::read_to_string(entry.path()).ok()?;
@@ -433,6 +433,18 @@ mod tests {
             let (_keep, directories) = rules(&[(name, text)]);
             assert_eq!(select(&directories, "src/a.x"), None, "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_wait_for_a_pipe_named_like_a_rule() {
+        let (keep, directories) = rules(&[("a.yml", "id: a\n")]);
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(keep.path().join("b.yml"))
+            .status();
+        assert!(pipe.unwrap().success());
+        let selection = select(&directories, "src/a.x").unwrap();
+        assert_eq!((selection.rules.len(), selection.configured), (1, 1));
     }
 
     #[cfg(unix)]

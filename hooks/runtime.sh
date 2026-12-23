@@ -48,14 +48,14 @@ slopgate_payload_target() {
 
 # Sets ROOT to the work tree of an absolute directory, as `git rev-parse --show-toplevel`
 # reports it. Returns 1 when there is none, and also when no parent directory has a slopgate
-# configuration: git can only name one of them, so its answer would change nothing.
+# configuration: git names one of them, so its answer would change nothing.
 # shellcheck disable=SC2034 # the hook that sources this file reads ROOT
 slopgate_project_root() { # directory
   local dir="${1%/}"
   [ -d "$dir/" ] || return 1
-  # A linked directory or these variables can lead to a work tree that is not a parent.
+  # These variables, a linked directory or a git directory can lead to one that is not a parent.
   if [ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}" ]; then
-    until [ -L "$dir" ] || [ -f "$dir/.slopgate/config.toml" ]; do
+    until [ -f "$dir/.slopgate/config.toml" ] || [ -L "$dir" ] || [ -f "$dir/HEAD" ]; do
       [ -n "$dir" ] || return 1
       dir="${dir%/*}"
     done

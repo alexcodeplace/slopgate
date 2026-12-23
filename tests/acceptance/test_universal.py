@@ -357,6 +357,11 @@ class GateAcceptance(unittest.TestCase):
         matching = [finding for finding in data["violations"] if finding["id"] == "project-no-print"]
         self.assertEqual([(finding["file"], finding["line"]) for finding in matching], [("src/invalid.py", 1)])
 
+    @unittest.skipIf(os.name == "nt", "the agent hooks are POSIX shell scripts")
+    def test_agent_hook_decisions(self) -> None:
+        result = execute(["bash", str(REPOSITORY / "hooks/test-hooks-decisions.sh")], self.root, 120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def require_ast_grep(self) -> None:
         if shutil.which("ast-grep") is None:
             if REQUIRE_COMPILERS:
@@ -405,7 +410,7 @@ class GateAcceptance(unittest.TestCase):
         self.write("packages/shared/a.py", "print('bad')\n")
         self.write("src/clean.py", "value = 1\n")
         try:
-            os.symlink("../packages/shared", self.root / "src/shared", target_is_directory=True)
+            os.symlink(os.path.join("..", "packages", "shared"), self.root / "src/shared", target_is_directory=True)
         except OSError:
             self.skipTest("symbolic links are not available")
         report = self.gate("--file", "src/shared/a.py", expected=1).stderr
