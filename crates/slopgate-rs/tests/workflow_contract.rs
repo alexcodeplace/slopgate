@@ -38,3 +38,17 @@ fn release_smokes_staged_native_binary_before_handover() {
     assert!(stage < smoke && smoke < handover);
     assert!(!workflow.contains("actions/upload-artifact"));
 }
+
+#[test]
+fn release_proves_its_npm_identity_before_publishing_and_uses_no_stored_token() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let dry_run = workflow.find("npm publish --dry-run").unwrap();
+    let identity = workflow
+        .find("Successfully retrieved and set token")
+        .unwrap();
+    let publish = workflow.find("npm publish --provenance").unwrap();
+    assert!(dry_run < identity && identity < publish);
+    assert!(workflow.contains("id-token: write"));
+    assert!(!workflow.contains("secrets."));
+}
