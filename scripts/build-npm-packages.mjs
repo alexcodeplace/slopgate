@@ -6,13 +6,19 @@
 // matching the host at runtime. No per-platform packages, no optionalDependencies.
 //
 // Because each binary is built natively (no cross-compilation), CI builds the
-// five targets on five runners, each staging its binary as an artifact; a final
-// job collects them all into vendor/ and publishes the single package.
+// five targets on five runners, each staging its binary and recording its sha256;
+// a final job collects them all into vendor/, verifies them and publishes the
+// single package.
 //
 // Usage (driven by .github/workflows/release.yml, also runnable locally):
 //   node scripts/build-npm-packages.mjs --stage <key>
 //       Copy target/<triple>/release/<bin> -> vendor/<key>/<bin> for one host.
 //       Run on the matching native runner after `cargo build --release --target`.
+//   node scripts/build-npm-packages.mjs --sha256 <key>
+//       Print the sha256 of the binary staged for one host.
+//   node scripts/build-npm-packages.mjs --verify
+//       Require vendor/ to hold exactly the binaries of all hosts, each with the
+//       sha256 that the JSON object in $EXPECTED_SHA256 gives for its key.
 //   node scripts/build-npm-packages.mjs --set-version <x.y.z>
 //       Rewrite root package.json version (called once before publish).
 //   node scripts/build-npm-packages.mjs --list-matrix
@@ -20,9 +26,10 @@
 //
 // No third-party deps; node >=18.
 
-import { mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, copyFileSync, writeFileSync, readFileSync, readdirSync, lstatSync, existsSync, chmodSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,6 +92,44 @@ function smoke(key) {
   process.exit(result.status ?? 1);
 }
 
+const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+function printSha256(key) {
+  const p = PLATFORMS.find((x) => x.key === key);
+  if (!p) {
+    console.error(`error: unknown platform "${key}". known: ${PLATFORMS.map((x) => x.key).join(', ')}`);
+    process.exit(1);
+  }
+  console.log(sha256(join(REPO, 'vendor', p.key, binName(p))));
+}
+
+function verify() {
+  const expected = JSON.parse(process.env.EXPECTED_SHA256 || '{}');
+  const vendor = join(REPO, 'vendor');
+  const wanted = PLATFORMS.map((p) => `${p.key}/${binName(p)}`);
+  const found = existsSync(vendor)
+    ? readdirSync(vendor, { recursive: true })
+      .filter((path) => !lstatSync(join(vendor, path)).isDirectory())
+      .map((path) => path.split(sep).join('/'))
+    : [];
+  const problems = [
+    ...wanted.filter((path) => !found.includes(path)).map((path) => `missing: vendor/${path}`),
+    ...found.filter((path) => !wanted.includes(path)).map((path) => `unexpected: vendor/${path}`),
+  ];
+  for (const p of PLATFORMS) {
+    const path = `${p.key}/${binName(p)}`;
+    if (!found.includes(path)) continue;
+    const file = join(vendor, path);
+    const actual = lstatSync(file).isFile() ? sha256(file) : 'not a regular file';
+    if (actual === expected[p.key]) console.log(`verified vendor/${path} ${actual}`);
+    else problems.push(`checksum mismatch: vendor/${path} is ${actual}, build recorded ${expected[p.key] || 'nothing'}`);
+  }
+  if (problems.length) {
+    for (const problem of problems) console.error(`error: ${problem}`);
+    process.exit(1);
+  }
+}
+
 function setVersion(version) {
   if (!version || !/^\d+\.\d+\.\d+/.test(version)) {
     console.error('error: --set-version <x.y.z> required');
@@ -106,7 +151,11 @@ if (cmd === '--stage') {
   console.log(JSON.stringify({ include: PLATFORMS }));
 } else if (cmd === '--smoke') {
   smoke(arg('--smoke'));
+} else if (cmd === '--sha256') {
+  printSha256(arg('--sha256'));
+} else if (cmd === '--verify') {
+  verify();
 } else {
-  console.error('usage: build-npm-packages.mjs (--stage <key> | --smoke <key> | --set-version <x.y.z> | --list-matrix)');
+  console.error('usage: build-npm-packages.mjs (--stage <key> | --smoke <key> | --sha256 <key> | --verify | --set-version <x.y.z> | --list-matrix)');
   process.exit(1);
 }
