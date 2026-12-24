@@ -9,11 +9,10 @@
 #
 # Trigger: push a semver tag, e.g. `git tag v1.0.0 && git push origin v1.0.0`.
 # Rehearsal: start the workflow by hand (workflow_dispatch). It builds, transfers and
-# checks everything, proves its identity to npm and does a dry run, but it never publishes.
+# checks everything, checks the npm token and does a dry run, but it never publishes.
 #
-# There is no npm token to store. npm trusts this workflow as a publisher of
-# `@alexcodeplace/slopgate` (npmjs.com, package settings, trusted publisher: this
-# repository, release.yml, no environment). Renaming this file breaks that trust.
+# Requires the repository secret NPM_TOKEN: an npm granular access token with write access
+# to `@alexcodeplace/slopgate` and "bypass 2FA". npm limits such tokens to 90 days.
 name: release
 
 on:
@@ -98,8 +97,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    # The id-token permission lets npm verify which workflow is publishing. Both trusted
-    # publishing and the provenance attestation depend on it.
+    # id-token: write is required by `npm publish --provenance` (OIDC attestation).
     permissions:
       contents: read
       id-token: write
@@ -110,15 +108,6 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-
-      - name: Require an npm that supports trusted publishing
-        run: |
-          npm_version="$(npm --version)"
-          echo "node $(node --version), npm $npm_version"
-          if ! printf '%s\n' 11.5.1 "$npm_version" | sort -V -C; then
-            echo "::error::trusted publishing needs npm 11.5.1 or later"
-            exit 1
-          fi
 
       - name: Collect the linux-x64 binary
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -177,17 +166,16 @@ jobs:
           REF: ${{ github.ref_name }}
         run: node scripts/build-npm-packages.mjs --set-version "${REF#v}"
 
-      # Even a dry run exchanges this workflow's identity for a short-lived npm token. npm
-      # only logs a refused exchange and carries on, so require the line that reports
-      # success. The token itself is not logged.
-      - name: Prove the npm identity and dry-run the publish
+      # A dry run does not notice an expired token, so ask npm who the token belongs to.
+      - name: Check the npm token and dry-run the publish
         run: |
-          npm publish --dry-run --provenance --access public --loglevel verbose 2>&1 | tee "$RUNNER_TEMP/dry-run.log"
-          if ! grep -qF 'Successfully retrieved and set token' "$RUNNER_TEMP/dry-run.log"; then
-            echo "::error::npm did not accept this workflow as a trusted publisher"
-            exit 1
-          fi
+          npm whoami
+          npm publish --dry-run --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish slopgate
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

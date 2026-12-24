@@ -1,4 +1,4 @@
-# ADR 0011: Release without hosted artifacts or a stored npm token
+# ADR 0011: Release without hosted artifacts
 
 ## Decision
 
@@ -8,9 +8,9 @@ Each build leg now computes the sha256 of its staged binary, exposes it as a job
 
 The workflow can also be started by hand as a rehearsal. It does everything a release does up to and including `npm publish --dry-run`. The real publish step runs only for a pushed `v*` tag. A release does the same dry run first, so it does not take a path that a rehearsal skips.
 
-The publish job no longer uses the repository secret `NPM_TOKEN`. npm rejected the stored token with 401 on 2026-12-24, and npm write tokens expire after at most 90 days, so a stored token would fail again. The job uses npm trusted publishing instead: npm verifies the identity GitHub issues to this workflow and answers with a short-lived token for this one package. This needs npm 11.5.1 or later, so the publish job runs on Node 24 and stops on an older npm.
+The publish job keeps using the repository secret `NPM_TOKEN`. npm rejected the previous token with 401 on 2026-12-24, so it was replaced that day by a granular access token that expires on 2027-03-24. A dry run does not notice an expired token, so the job runs `npm whoami` first and stops when npm rejects the token.
 
-npm makes this exchange during a dry run too, but it only logs a refusal and carries on. The job therefore requires npm's message that the exchange succeeded, and stops without it.
+npm trusted publishing, which needs no stored token, was prepared and dropped: npm registers a trusted publisher only for an account with two-factor authentication. The repository owner wrote on 2026-12-24: "i dont want 2fa".
 
 ## Compatibility
 
@@ -18,7 +18,7 @@ The published package has the same layout, launcher, platforms and provenance at
 
 Cache entries are temporary: GitHub removes entries that have not been used for seven days, and may remove them earlier when the repository exceeds its cache limit. When only the publish job is run again after that, it stops at the missing entry and all jobs have to be run again. A failed save is only a warning in the build leg; the publish job then stops at the missing entry. No outcome of the transfer can publish an incomplete or different set of binaries.
 
-The package owner has to register this repository and `release.yml` as trusted publisher on npmjs.com, without an environment. Until then, and after the workflow file is renamed, both a rehearsal and a release stop before publishing. npm trusts the workflow file, not a branch or tag: as with the stored token, whoever can push a changed `release.yml` to this repository can publish. The dry run also refuses a version that is already published, so a rehearsal needs a new version in `package.json`.
+The stored token has to be replaced before it expires; npm allows at most 90 days. npm has also announced that tokens which bypass two-factor authentication lose direct publishing, with January 2027 as the target. From then on a release needs trusted publishing or an approval by hand, and both need two-factor authentication. The dry run refuses a version that is already published, so a rehearsal needs a new version in `package.json`.
 
 ## Performance
 
@@ -30,11 +30,11 @@ A manual start is only possible once the file is on the default branch, so the r
 
 - All five platforms built and passed their smoke test. For hours GitHub had no `macos-15` machine for the darwin-arm64 build, so that build needed several attempts. The binaries saved by earlier attempts of the same run stayed usable.
 - The publish job restored all five binaries on Linux, including the Windows one, and every checksum matched. It ran Node 24.24.0 with npm 11.21.3.
-- npm refused the identity exchange with "OIDC token exchange error - package not found", because the trusted publisher was not registered yet. The dry run itself still ended with exit code 0, and the job stopped as intended because npm's success message was missing.
+- That run still used trusted publishing, and stopped before publishing because npm refused it. The dry run of the package itself passed.
 
-A successful identity exchange has not been shown yet. The publish job of that run has to be repeated after the registration, and must pass before a release tag is pushed. That the publish step is skipped by its own condition when everything before it succeeds can also only be seen then.
+The new token was checked against npm on 2026-12-24: `npm whoami` answers with the package owner. The token has not been used by this workflow yet; the first release shows that.
 
-The `--verify` command was run against a complete set, an additional file, a changed file, a missing file and missing checksums. Only the complete set passed. The release test in `crates/slopgate-rs/tests/workflow_contract.rs` named the upload action; it now requires the smoke test to come before `actions/cache/save` and `actions/upload-artifact` to be absent. A second test requires the identity check before the publish and no use of a repository secret. All required CI checks apply unchanged.
+The `--verify` command was run against a complete set, an additional file, a changed file, a missing file and missing checksums. Only the complete set passed. The release test in `crates/slopgate-rs/tests/workflow_contract.rs` named the upload action; it now requires the smoke test to come before `actions/cache/save` and `actions/upload-artifact` to be absent. A second test requires the token check and the dry run before the publish. All required CI checks apply unchanged.
 
 ## Review authorization
 
