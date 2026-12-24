@@ -22,7 +22,7 @@ The scanner, its benchmarks and its budgets are unchanged. Each release adds fiv
 
 The complete workflow must succeed as a rehearsal on all five platforms before this change is merged, including the Windows binary restored on Linux, the checksum comparison, `npm whoami` and the dry run, and with the publish step skipped. A manual start is only possible once the file is on the default branch, so the rehearsal uses a temporary push trigger for the working branch, which a later commit removes. The final difference must not contain it.
 
-The `--verify` command was run against a complete set, an additional file, a changed file, a missing file and missing checksums. Only the complete set passed. All required CI checks apply unchanged.
+The `--verify` command was run against a complete set, an additional file, a changed file, a missing file and missing checksums. Only the complete set passed. The release test in `crates/slopgate-rs/tests/workflow_contract.rs` named the upload action; it now requires the smoke test to come before `actions/cache/save` and `actions/upload-artifact` to be absent. All required CI checks apply unchanged.
 
 ## Review authorization
 
