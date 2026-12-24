@@ -22,11 +22,17 @@ The package owner has to register this repository and `release.yml` as trusted p
 
 ## Performance
 
-The scanner, its benchmarks and its budgets are unchanged. Each release adds five small cache entries, which GitHub removes when they are no longer used. The checksum and the comparison read about 17 MB in total. The dry run packs the package once more.
+The scanner, its benchmarks and its budgets are unchanged. Each release adds five small cache entries, which GitHub removes when they are no longer used. The checksum and the comparison read about 20 MB in total. The dry run packs the package once more.
 
 ## Verification
 
-The complete workflow must succeed as a rehearsal on all five platforms before this change is merged, including the Windows binary restored on Linux, the checksum comparison, the identity exchange with npm and the dry run, and with the publish step skipped. A manual start is only possible once the file is on the default branch, so the rehearsal uses a temporary push trigger for the working branch, which a later commit removes. The final difference must not contain it.
+A manual start is only possible once the file is on the default branch, so the rehearsal used a temporary push trigger for the working branch. It has been removed again. Rehearsal run 51508063414 at commit e1da838 shows, on 2026-12-24:
+
+- All five platforms built and passed their smoke test. For hours GitHub had no `macos-15` machine for the darwin-arm64 build, so that build needed several attempts. The binaries saved by earlier attempts of the same run stayed usable.
+- The publish job restored all five binaries on Linux, including the Windows one, and every checksum matched. It ran Node 24.24.0 with npm 11.21.3.
+- npm refused the identity exchange with "OIDC token exchange error - package not found", because the trusted publisher was not registered yet. The dry run itself still ended with exit code 0, and the job stopped as intended because npm's success message was missing.
+
+A successful identity exchange has not been shown yet. The publish job of that run has to be repeated after the registration, and must pass before a release tag is pushed. That the publish step is skipped by its own condition when everything before it succeeds can also only be seen then.
 
 The `--verify` command was run against a complete set, an additional file, a changed file, a missing file and missing checksums. Only the complete set passed. The release test in `crates/slopgate-rs/tests/workflow_contract.rs` named the upload action; it now requires the smoke test to come before `actions/cache/save` and `actions/upload-artifact` to be absent. A second test requires the identity check before the publish and no use of a repository secret. All required CI checks apply unchanged.
 

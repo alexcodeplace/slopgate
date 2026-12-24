@@ -20,8 +20,6 @@ on:
   push:
     tags:
       - 'v*'
-    branches:
-      - wt/release-without-artifacts
   workflow_dispatch:
 
 permissions:
