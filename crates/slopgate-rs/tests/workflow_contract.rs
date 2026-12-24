@@ -25,7 +25,7 @@ fn reusable_workflow_defaults_to_disposable_github_runner_and_runs_full_chain() 
 }
 
 #[test]
-fn release_smokes_staged_native_binary_before_upload() {
+fn release_smokes_staged_native_binary_before_handover() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     let stage = workflow
@@ -34,6 +34,18 @@ fn release_smokes_staged_native_binary_before_upload() {
     let smoke = workflow
         .find("node scripts/build-npm-packages.mjs --smoke")
         .unwrap();
-    let upload = workflow.find("actions/upload-artifact@v7").unwrap();
-    assert!(stage < smoke && smoke < upload);
+    let handover = workflow.find("actions/cache/save@").unwrap();
+    assert!(stage < smoke && smoke < handover);
+    assert!(!workflow.contains("actions/upload-artifact"));
+}
+
+#[test]
+fn release_checks_its_npm_token_before_publishing() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let whoami = workflow.find("npm whoami").unwrap();
+    let dry_run = workflow.find("npm publish --dry-run").unwrap();
+    let publish = workflow.find("run: npm publish --provenance").unwrap();
+    assert!(whoami < dry_run && dry_run < publish);
+    assert!(workflow.contains("id-token: write"));
 }

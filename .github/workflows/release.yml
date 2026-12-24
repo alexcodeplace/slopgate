@@ -2,15 +2,24 @@
 # npm package `@alexcodeplace/slopgate` bundling every platform's prebuilt binary under vendor/.
 # bin/slopgate picks the binary matching the host at install/run time.
 #
+# The binaries travel between the jobs through the Actions cache, not through hosted
+# artifacts, which the repository's Actions policy does not allow. Each build leg puts
+# the sha256 of its binary in the cache key and in a job output. The publish job restores
+# exactly those entries and compares every file with its checksum before it publishes.
+#
 # Trigger: push a semver tag, e.g. `git tag v1.0.0 && git push origin v1.0.0`.
-# Requires repository secret NPM_TOKEN (an npm automation token with publish rights
-# to `@alexcodeplace/slopgate`).
+# Rehearsal: start the workflow by hand (workflow_dispatch). It builds, transfers and
+# checks everything, checks the npm token and does a dry run, but it never publishes.
+#
+# Requires the repository secret NPM_TOKEN: an npm granular access token with write access
+# to `@alexcodeplace/slopgate` and "bypass 2FA". npm limits such tokens to 90 days.
 name: release
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,8 +35,15 @@ defaults:
 
 jobs:
   # One leg per host: build its target natively (no cross-compilation), stage the
-  # binary into vendor/<key>/, and upload that as an artifact for the publish job.
+  # binary into vendor/<key>/, and cache that directory for the publish job.
   build:
+    # Each leg sets only the output named after its own platform key.
+    outputs:
+      linux-x64: ${{ steps.checksum.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.checksum.outputs.linux-arm64 }}
+      darwin-x64: ${{ steps.checksum.outputs.darwin-x64 }}
+      darwin-arm64: ${{ steps.checksum.outputs.darwin-arm64 }}
+      win32-x64: ${{ steps.checksum.outputs.win32-x64 }}
     strategy:
       fail-fast: true
       matrix:
@@ -59,13 +75,25 @@ jobs:
       - name: Smoke staged native binary
         run: node scripts/build-npm-packages.mjs --smoke "${{ matrix.key }}"
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: vendor-${{ matrix.key }}
-          path: vendor
-          if-no-files-found: error
+      - name: Record the binary's checksum
+        id: checksum
+        run: |
+          sha256="$(node scripts/build-npm-packages.mjs --sha256 "${{ matrix.key }}")"
+          echo "${{ matrix.key }}=$sha256" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
 
-  # After all binaries exist, collect them into vendor/ and publish one package.
+      # The checksum in the key keeps a re-run leg apart from its earlier attempt. The path
+      # and enableCrossOsArchive must be the same here and in the publish job, because both
+      # are part of the cache entry's identity.
+      - name: Hand the binary to the publish job
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/${{ matrix.key }}
+          key: release-${{ github.run_id }}-${{ matrix.key }}-${{ steps.checksum.outputs.sha256 }}
+          enableCrossOsArchive: true
+
+  # After all binaries exist, collect them into vendor/ and publish one package. Only a
+  # pushed v* tag publishes; a rehearsal ends after the dry run.
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -78,29 +106,76 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - name: Collect platform binaries
-        uses: actions/download-artifact@v8
+      - name: Collect the linux-x64 binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          pattern: vendor-*
-          merge-multiple: true
-          path: vendor
+          path: vendor/linux-x64
+          key: release-${{ github.run_id }}-linux-x64-${{ needs.build.outputs.linux-x64 }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
 
-      # upload/download-artifact@v4 does NOT preserve the executable bit, so the
-      # staged 0755 binaries arrive here as 0644 and npm packs them non-executable
-      # (launcher then dies with EACCES). Restore +x before packing. The Windows
-      # .exe needs no bit; only the unix `slopgate-rs` files do.
+      - name: Collect the linux-arm64 binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/linux-arm64
+          key: release-${{ github.run_id }}-linux-arm64-${{ needs.build.outputs.linux-arm64 }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Collect the darwin-x64 binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/darwin-x64
+          key: release-${{ github.run_id }}-darwin-x64-${{ needs.build.outputs.darwin-x64 }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Collect the darwin-arm64 binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/darwin-arm64
+          key: release-${{ github.run_id }}-darwin-arm64-${{ needs.build.outputs.darwin-arm64 }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Collect the win32-x64 binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/win32-x64
+          key: release-${{ github.run_id }}-win32-x64-${{ needs.build.outputs.win32-x64 }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Check the binaries against the build checksums
+        env:
+          EXPECTED_SHA256: ${{ toJSON(needs.build.outputs) }}
+        run: node scripts/build-npm-packages.mjs --verify
+
+      # npm packs file modes as they are, and a non-executable engine makes the launcher
+      # die with EACCES. Set +x here rather than rely on the transfer to keep it. The
+      # Windows .exe needs no bit; only the unix `slopgate-rs` files do.
       - name: Restore executable bit on engine binaries
         run: find vendor -type f -name slopgate-rs -exec chmod 0755 {} +
 
       - name: Set version from tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           REF: ${{ github.ref_name }}
         run: node scripts/build-npm-packages.mjs --set-version "${REF#v}"
 
+      # A dry run does not notice an expired token, so ask npm who the token belongs to.
+      - name: Check the npm token and dry-run the publish
+        run: |
+          npm whoami
+          npm publish --dry-run --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Publish slopgate
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
