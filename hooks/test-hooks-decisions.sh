@@ -31,8 +31,18 @@ chk baseline-guard.sh 2 "Write baseline.json blocked"    '{"tool_name":"Write","
 chk baseline-guard.sh 2 "Bash npx wrapper blocked"       "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npx $BCMD\"}}"
 chk baseline-guard.sh 2 "Bash node bin wrapper blocked"  "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"node ./dist/bin/$BCMD --update\"}}"
 chk baseline-guard.sh 2 "Bash mv baseline blocked"       "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"mv $BJSON /tmp/x\"}}"
+chk baseline-guard.sh 2 "escaped letter still blocked"   '{"tool_name":"Edit","tool_input":{"file_path":"/x/.slopgate/\u0062aseline.json"}}'
 chk baseline-guard.sh 0 "Read is not gated"              '{"tool_name":"Read","tool_input":{"file_path":"/x/.slopgate/baseline.json"}}'
 chk baseline-guard.sh 0 "empty payload allowed"          ''
+
+# A call that only mentions slopgate is answered without a runtime, so a host without one stays quiet.
+for payload in '{"tool_name":"Bash","tool_input":{"command":"slopgate --staged --config .slopgate/config.toml"}}' \
+  '{"tool_name":"Edit","tool_input":{"file_path":"/x/.slopgate/config.toml"}}'; do
+  quiet=$(printf '%s' "$payload" | env -i HOME="$SANDBOX" PATH=/nonexistent SLOPGATE_SYSTEM_RUNTIME= \
+    /bin/bash "$HERE/baseline-guard.sh" 2>&1); rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "$quiet" ]; then echo "PASS (0) mention of slopgate needs no runtime"; pass=$((pass+1))
+  else echo "FAIL mention of slopgate needs no runtime (rc=$rc): $quiet"; fail=$((fail+1)); fi
+done
 
 # A block must still emit the operator-facing reason and the bypass-attempt stats row.
 mkdir -p "$SANDBOX/.slopgate/sessions"
