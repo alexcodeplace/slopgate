@@ -1,7 +1,7 @@
 //! jscpd adapter — mirrors `src/checkers/jscpd.mjs`.
 
 use crate::checkers::index::{CheckerRunOpts, CheckerRunResult, DetectResult};
-use crate::checkers::shared::{local_bin, run_tool, source_line, truncate_chars};
+use crate::checkers::shared::{local_bin, repo_relative_path, run_tool, source_line};
 use serde_json::Value;
 use slopgate_core::config::ResolvedConfig;
 use slopgate_core::report::Violation;
@@ -113,6 +113,24 @@ pub fn parse_jscpd_report(json_text: &str) -> Result<Vec<JscpdClone>, String> {
     Ok(out)
 }
 
+/// The repository path of a file in an absolute report. jscpd 5 names a file relative to the
+/// scanned root it lies in, so without `--absolute` neither the reader nor `source_line` could
+/// find it, and files of two roots could share one name.
+fn repo_path(repo: &Path, name: &str) -> String {
+    let relative = repo_relative_path(repo, name);
+    if Path::new(&relative).is_relative() {
+        return relative;
+    }
+    // The report may name the physical path of a repository that is reached through a link.
+    match (repo.canonicalize(), Path::new(name).canonicalize()) {
+        (Ok(repo), Ok(file)) => file
+            .strip_prefix(&repo)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(relative),
+        _ => relative,
+    }
+}
+
 pub fn clone_violations(
     clones: &[JscpdClone],
     staged_files: Option<&[String]>,
@@ -147,7 +165,7 @@ pub fn clone_violations(
             full_line: repo_root
                 .map(|r| source_line(r, mine, line))
                 .unwrap_or_default(),
-            text: truncate_chars(&format!("duplicates {other} ({} lines)", c.lines), 90),
+            text: format!("duplicates {other} ({} lines)", c.lines),
             resolution: "Extract a shared util / import the existing implementation.".into(),
             engine: "checker:jscpd".into(),
         });
@@ -201,6 +219,7 @@ pub fn run(config: &ResolvedConfig, cfg: &Value, opts: CheckerRunOpts<'_>) -> Ch
             "--output".into(),
             out_dir.to_string_lossy().into_owned(),
             "--silent".into(),
+            "--absolute".into(),
         ]);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let res = run_tool(&bin, &arg_refs, Some(repo), Some(timeout_ms));
@@ -238,8 +257,15 @@ pub fn run(config: &ResolvedConfig, cfg: &Value, opts: CheckerRunOpts<'_>) -> Ch
                 };
             }
         };
-        let clones = match parse_jscpd_report(&content) {
-            Ok(c) => c,
+        let clones: Vec<JscpdClone> = match parse_jscpd_report(&content) {
+            Ok(clones) => clones
+                .into_iter()
+                .map(|clone| JscpdClone {
+                    first_file: repo_path(repo, &clone.first_file),
+                    second_file: repo_path(repo, &clone.second_file),
+                    ..clone
+                })
+                .collect(),
             Err(e) => {
                 return CheckerRunResult {
                     warnings: vec![],
@@ -318,14 +344,12 @@ mod tests {
         assert!(clone_violations(&clones, Some(&staged), None).is_empty());
     }
 
-    #[test]
-    fn detect_false_when_no_local_jscpd() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let config = ResolvedConfig {
-            repo_root: dir.path().to_string_lossy().into_owned(),
-            config_dir: dir.path().join(".slopgate").to_string_lossy().into_owned(),
+    fn config_for(root: &Path, roots_rel: Vec<String>) -> ResolvedConfig {
+        ResolvedConfig {
+            repo_root: root.to_string_lossy().into_owned(),
+            config_dir: root.join(".slopgate").to_string_lossy().into_owned(),
             roots: vec![],
-            roots_rel: vec![],
+            roots_rel,
             exts: Default::default(),
             skip_dirs: Default::default(),
             patterns: vec![],
@@ -347,9 +371,99 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
-        };
-        let det = detect(&config, &serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn detect_false_when_no_local_jscpd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let det = detect(&config_for(dir.path(), vec![]), &serde_json::json!({}));
         assert!(!det.available);
         assert_eq!(det.reason.as_deref(), Some("no local jscpd binary"));
+    }
+
+    #[test]
+    fn repo_path_names_files_from_the_repository_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join("packages/ui/src")).unwrap();
+        let file = repo.join("packages/ui/src/a.ts");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(
+            repo_path(&repo, &file.to_string_lossy()),
+            "packages/ui/src/a.ts"
+        );
+        assert_eq!(repo_path(&repo, "src/a.ts"), "src/a.ts");
+        assert_eq!(repo_path(&repo, "./src/a.ts"), "src/a.ts");
+        let outside = tempfile::TempDir::new().unwrap();
+        let foreign = outside.path().join("b.ts");
+        std::fs::write(&foreign, "").unwrap();
+        let named = repo_path(&repo, &foreign.to_string_lossy());
+        assert!(Path::new(&named).is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_path_follows_a_linked_repository() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join("src/a.ts"), "").unwrap();
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            repo_path(&link, &real.join("src/a.ts").to_string_lossy()),
+            "src/a.ts"
+        );
+    }
+
+    /// jscpd 5 names files relative to the scanned root unless it is asked for absolute paths.
+    #[cfg(unix)]
+    #[test]
+    fn run_reports_repository_paths_for_several_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        for folder in ["app/src/deep", "lib/src", "node_modules/.bin"] {
+            std::fs::create_dir_all(repo.join(folder)).unwrap();
+        }
+        std::fs::write(repo.join("app/src/deep/a.ts"), "const copied = 1\n").unwrap();
+        std::fs::write(repo.join("lib/src/b.ts"), "// first\nconst copied = 1\n").unwrap();
+        let tool = repo.join("node_modules/.bin/jscpd");
+        std::fs::write(
+            &tool,
+            r#"#!/bin/sh
+a=deep/a.ts b=b.ts
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --absolute) a="$PWD/app/src/deep/a.ts" b="$PWD/lib/src/b.ts" ;;
+    --output) out="$2" ;;
+  esac
+  shift
+done
+printf '{"duplicates":[{"lines":8,"firstFile":{"name":"%s","start":2,"end":9},"secondFile":{"name":"%s","start":1,"end":8}}]}' "$b" "$a" >"$out/jscpd-report.json"
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&tool, permissions).unwrap();
+
+        let result = run(
+            &config_for(&repo, vec!["app/src".into(), "lib/src".into()]),
+            &serde_json::json!({}),
+            CheckerRunOpts {
+                files: None,
+                mode: "staged",
+            },
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let [finding] = result.violations.as_slice() else {
+            panic!("{:?}", result.violations);
+        };
+        assert_eq!(finding.file, "lib/src/b.ts");
+        assert_eq!(finding.line, 2);
+        assert_eq!(finding.full_line, "const copied = 1");
+        assert_eq!(finding.text, "duplicates app/src/deep/a.ts:1-8 (8 lines)");
     }
 }
