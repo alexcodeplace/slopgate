@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: async onClick on a <button> with no disabled state — double-submit / silent wait
 note: '{"severity":"high","category":"convention","resolution":"Disable the trigger while the promise is in flight (disabled={pending}) and show an inline loading indicator. Prevents double-submit and ghost interactions (ANTI-SLOP UX §3/§12)."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

@@ -1,0 +1,34 @@
+id: promise-error-swallowed-ts
+language: typescript
+severity: error
+message: 'Rejected promise is ignored'
+note: '{"id":"promise-error-swallowed","severity":"high","category":"convention","resolution":"Let the error reach the caller, or answer with a named failure that the caller has to handle."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  any:
+    - any:
+        - kind: arrow_function
+        - kind: function_expression
+      has:
+        field: body
+        regex: '^\{(?:\s|//[^\n]*\n|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*\}$|^undefined$|^void 0$'
+    - kind: identifier
+      regex: ^_?no[oO]p$
+  inside:
+    kind: arguments
+    inside:
+      kind: call_expression
+      has:
+        field: function
+        kind: member_expression
+        has:
+          field: property
+          regex: ^catch$

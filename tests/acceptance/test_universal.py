@@ -531,6 +531,56 @@ class GateAcceptance(unittest.TestCase):
         self.write("src/a.py", "value = 1\n")
         self.assertIn("Duplicate rule id", self.gate("--file", "src/a.py", expected=2).stderr)
 
+    def test_a_copy_of_a_shipped_rule_is_loaded_once_and_a_changed_copy_is_explained(self) -> None:
+        self.require_ast_grep()
+        shipped = REPOSITORY / "rules/baseline/ast"
+        copies = self.root / ".slopgate/rules"
+        shutil.copytree(shipped, copies)
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.write("src/a.ts", "try { read(); } catch {}\n")
+        for args in (("--file", "src/a.ts"), ("scan", "--scope", "repo", "--tier", "fast")):
+            result = self.gate(*args, expected=1)
+            self.assertEqual((result.stdout + result.stderr).count("src/a.ts:1"), 1, result.stderr)
+        changed = copies / "empty-catch-block-ts.yml"
+        changed.write_text(changed.read_text(encoding="utf-8") + "# ours\n", encoding="utf-8")
+        error = self.gate("--file", "src/a.ts", expected=2).stderr
+        for part in ("Duplicate rule id", str(changed), str(shipped), "astDisable"):
+            self.assertIn(part, error)
+
+    def test_a_configuration_that_checks_nothing_is_incomplete(self) -> None:
+        self.write(".slopgate/config.toml", 'roots = ["src"]\nexts = []\nastEnabled = false\n')
+        self.git("add", ".")
+        for args in (("--file", "src/source.data"), ("--staged",), ("scan", "--scope", "repo")):
+            self.assertIn("no rule and no checker", self.gate(*args, expected=2).stderr)
+        self.write(".slopgate/empty.json", '{"project": []}')
+        self.config('rules = ["./empty.json"]\n')
+        self.assertIn("contains no rule", self.gate("--file", "src/source.data", expected=2).stderr)
+
+    def test_a_missing_rule_folder_is_incomplete_and_an_empty_one_of_a_new_project_is_not(self) -> None:
+        self.require_ast_grep()
+        self.config('astRules="./rules"\n', native_ast=True)
+        self.git("add", ".")
+        for args in (("--file", "src/source.data"), ("--file", "src/absent.data"), ("--staged",), ("scan", "--scope", "repo")):
+            self.gate(*args, expected=2)
+        (self.root / ".slopgate/rules").mkdir()
+        self.gate("--file", "src/source.data", expected=0)
+
+    def test_structural_packs_read_code_and_not_prose_in_every_kind_of_file(self) -> None:
+        self.require_ast_grep()
+        self.config('baseline = ["as-any", "ts-suppress", "eval-ban", "no-stubs", "no-console"]\n', native_ast=True)
+        prose = "// as good as any, and eval(code) is only a word here\n"
+        code = "const a = b as any;\nconsole.log(a);\n"
+        for name in ("a.ts", "a.tsx", "a.mts", "a.cts"):
+            self.write(f"src/{name}", prose + code)
+        self.write("src/a.astro", f"---\n{prose}{code}---\n<p>b as any, eval(code)</p>\n<script>\n// @ts-ignore\neval(x);\n</script>\n")
+        self.write("src/a.test.ts", code)
+        found = {(finding["file"], finding["id"], finding["line"]) for finding in self.scan(1, tier="fast")["violations"]}
+        expected = {(f"src/{name}", rule, line) for name in ("a.ts", "a.tsx", "a.mts", "a.cts") for rule, line in (("as-any-cast", 2), ("console-call", 3))}
+        expected |= {("src/a.astro", rule, line) for rule, line in (("as-any-cast", 3), ("console-call", 4), ("ts-suppress-added", 8), ("eval-dynamic-code", 9))}
+        self.assertEqual(found, expected)
+        result = self.gate("--file", "src/a.astro", expected=1)
+        self.assertIn("const a = b as any;", result.stdout + result.stderr)
+
     def test_broken_structural_rule_fails_every_scan_it_can_affect(self) -> None:
         self.require_ast_grep()
         self.write(".slopgate/rules/broken.yml", "id: broken\nlanguage: Python\nfiles: ['src/pkg/**']\nrule:\n  kind: no_such_kind\n")

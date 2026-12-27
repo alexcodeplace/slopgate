@@ -1,0 +1,14 @@
+id: ts-suppress-added-tsx
+language: tsx
+severity: error
+message: 'TypeScript suppression directive'
+note: '{"id":"ts-suppress-added","severity":"high","category":"convention","resolution":"Fix the underlying type error; remove the suppression."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: comment
+  regex: '(?:^//+|^/\*+|\n)[\s*]*@ts-(?:ignore|expect-error|nocheck)\b'

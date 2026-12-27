@@ -371,6 +371,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         }
     }
 

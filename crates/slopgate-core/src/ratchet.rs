@@ -45,6 +45,18 @@ pub fn fingerprint_violation(v: &Violation, file_override: Option<&str>) -> Stri
     )
 }
 
+/// Every fingerprint under which a finding may have been accepted. A structural rule that took
+/// over the ID of a text rule reports the same line, so what was accepted stays accepted.
+pub fn accepted_fingerprints(v: &Violation, file_override: Option<&str>) -> Vec<String> {
+    let mut fingerprints = vec![fingerprint_violation(v, file_override)];
+    if v.engine == "ast" {
+        let mut text_finding = v.clone();
+        text_finding.engine = "regex".into();
+        fingerprints.push(fingerprint_violation(&text_finding, file_override));
+    }
+    fingerprints
+}
+
 fn one() -> u32 {
     1
 }
@@ -186,15 +198,12 @@ pub fn filter_new(
     let mut consumed: HashMap<String, u32> = HashMap::new();
 
     for v in violations {
-        let fp = fingerprint_violation(v, None);
-        let candidates = [
-            Some(fp),
-            renames
-                .get(&v.file)
-                .map(|old| fingerprint_violation(v, Some(old))),
-        ];
+        let mut candidates = accepted_fingerprints(v, None);
+        if let Some(old) = renames.get(&v.file) {
+            candidates.extend(accepted_fingerprints(v, Some(old)));
+        }
         let mut hit = false;
-        for fingerprint in candidates.into_iter().flatten() {
+        for fingerprint in candidates {
             if let Some(entry) = entries.get(&fingerprint) {
                 let used = consumed.entry(fingerprint).or_default();
                 if *used < entry.count
@@ -377,6 +386,29 @@ mod tests {
         assert_eq!(result.baselined_count, 1);
         assert_eq!(result.fresh.len(), 1);
         assert_eq!(result.fresh[0].id, "other-rule");
+    }
+
+    #[test]
+    fn a_finding_accepted_from_a_text_rule_stays_accepted() {
+        let finding = |engine: &str, line: &str| {
+            violation_from_json(&serde_json::json!({
+                "engine": engine, "id": "as-any-cast", "file": "src/a.ts",
+                "text": line, "fullLine": line
+            }))
+        };
+        let accepted = finding("regex", "a as any");
+        let entry = BaselineEntry {
+            count: 1,
+            rule_id: "as-any-cast".into(),
+            file: "src/a.ts".into(),
+        };
+        let entries = HashMap::from([(fingerprint_violation(&accepted, None), entry)]);
+        let found = [finding("ast", "a as any"), finding("ast", "a as any")];
+        let result = filter_new(&found, &entries, &HashMap::new());
+        // Accepted once is accepted once.
+        assert_eq!((result.baselined_count, result.fresh.len()), (1, 1));
+        let other = filter_new(&[finding("ast", "b as any")], &entries, &HashMap::new());
+        assert_eq!(other.fresh.len(), 1);
     }
 
     #[test]

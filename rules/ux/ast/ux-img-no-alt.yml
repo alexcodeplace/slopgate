@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: <img> without an alt attribute — invisible to screen readers
 note: '{"severity":"high","category":"convention","resolution":"Add alt text (alt=\"…\"), or alt=\"\" for purely decorative images (ANTI-SLOP UX §11). Semantic/accessible by default."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

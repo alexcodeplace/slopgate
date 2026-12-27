@@ -19,6 +19,7 @@ pub mod regex_engine;
 pub mod report;
 pub mod rules;
 pub mod severity;
+pub mod source_view;
 pub mod stats;
 pub mod suppressions;
 pub mod temp;

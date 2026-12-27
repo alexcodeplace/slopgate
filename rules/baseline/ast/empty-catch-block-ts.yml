@@ -2,9 +2,17 @@ id: empty-catch-block-ts
 language: typescript
 severity: error
 message: Empty catch block swallows error silently
-note: '{"severity":"high","category":"convention","resolution":"Handle or rethrow. Minimum: log with context (console.error). Comment-only bodies count as empty."}'
+note: '{"severity":"high","category":"convention","resolution":"Rethrow, return a named failure, or end the operation. A comment or a log line does not handle an error."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
 rule:
-  pattern: 'try { $A } catch ($E) {}'
+  kind: catch_clause
+  has:
+    field: body
+    regex: '^\{(?:\s|//[^\n]*\n|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*\}$'
 ignores:
   - '**/*.test.ts'
   - '**/*.test.tsx'

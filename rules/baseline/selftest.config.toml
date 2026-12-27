@@ -4,9 +4,9 @@
 # astRules is intentionally omitted; the resolver always adds
 # rules/baseline/ast, and UX-high adds rules/ux/ast.
 roots = ["rules/baseline/fixtures/src"]
-exts = [".ts", ".tsx"]
+exts = [".ts", ".tsx", ".astro"]
 skipDirs = ["node_modules"]
-baseline = ["no-stubs", "ts-suppress", "as-any", "no-narration-comments", "markers", "raw-hex", "kv-ban", "live-secrets", "eval-ban", "pii-logs", "weak-hash", "sql-safety"]
+baseline = ["no-stubs", "ts-suppress", "as-any", "no-narration-comments", "markers", "raw-hex", "kv-ban", "live-secrets", "eval-ban", "pii-logs", "weak-hash", "sql-safety", "non-null-assertions", "swallowed-errors", "no-console", "unawaited-work"]
 stack = ["debug", "astryx-single-system"]
 rules = []
 suppressions = "./fixtures/suppressions.json"

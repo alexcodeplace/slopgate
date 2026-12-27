@@ -112,7 +112,9 @@ worth a rule at all — is a product-intent call. Per project discipline (cursor
 an implementing/audit agent **reports** candidates; the orchestrator (+ user for genuine intent calls)
 **decides**. Pick the high-confidence, low-FP candidates to ship now; defer low-confidence ones with a
 one-line reason (never let them silently vanish). Enable baseline packs (`raw-hex`, `kv-ban`, …) only
-when the candidate review shows the project actually wants them.
+when the candidate review shows the project actually wants them. For a TypeScript project propose the packs
+for the usual mistakes: `non-null-assertions`, `swallowed-errors`, `no-console`, `unawaited-work`.
+Never copy shipped rules into `rules/ast`.
 
 ## Step 4b — Offer the UX module (greenfield only)
 

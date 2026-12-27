@@ -748,6 +748,12 @@ mod tests {
         format!("{}/tests/fixtures/config.toml", env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// The text rules leave code to the structural rules only where those run.
+    fn text_only_config() -> String {
+        let shared = fs::read_to_string(cfg_path()).unwrap();
+        format!("astEnabled = false\n{shared}")
+    }
+
     #[test]
     fn compile_lookahead_pattern() {
         let packs = packs::baseline_packs();
@@ -824,7 +830,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/bad.ts"), "const x = foo as any;\n").unwrap();
 
-        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let config = resolve_config_str_with_root(root, &text_only_config());
 
         let files = vec!["src/bad.ts".to_string()];
         let violations = scan_regex(&config, &files, false);
@@ -931,7 +937,7 @@ staged = ["high"]
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/ok.ts"), "const x = foo as any;\n").unwrap();
 
-        let config = resolve_config_str_with_root(root, &fs::read_to_string(cfg_path()).unwrap());
+        let config = resolve_config_str_with_root(root, &text_only_config());
 
         let files = vec!["src/missing.ts".to_string(), "src/ok.ts".to_string()];
         let errors = scan_regex_checked(&config, &files, false).unwrap_err();

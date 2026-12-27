@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: <button> without an explicit type — defaults to "submit" and can fire forms
 note: '{"severity":"high","category":"convention","resolution":"Add type=\"button\" (or type=\"submit\" intentionally). A typeless button inside a form submits it on click — a classic silent bug (ANTI-SLOP UX §3/§11)."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

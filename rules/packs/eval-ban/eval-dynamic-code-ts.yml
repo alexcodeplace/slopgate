@@ -1,0 +1,26 @@
+id: eval-dynamic-code-ts
+language: typescript
+severity: error
+message: 'Dynamic code evaluation (eval / new Function)'
+note: '{"id":"eval-dynamic-code","severity":"critical","category":"security","resolution":"Eliminate eval(); use static dispatch tables or data-driven config."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+  - '**/tests/**'
+  - '**/scripts/**'
+rule:
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        regex: '^(?:(?:window|globalThis|self|global)(?:\?\.|\.))?(?:eval|Function)$|^\(0,\s*eval\)$'
+    - kind: new_expression
+      has:
+        field: constructor
+        regex: '^(?:(?:window|globalThis|self|global)\.)?Function$'

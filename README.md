@@ -49,6 +49,25 @@ staged = ["critical", "high"]
 
 Place this at `.slopgate/config.toml`. Scan roots are repository-relative. Rule, fixture and suppression paths are configuration-directory-relative. Empty `exts` selects all files under the roots; narrow roots/extensions or exclusions when a tree contains generated/binary assets. Tests are not globally excluded. Rule-owned `scanTestFiles`, include globs and exclude globs determine each text rule's scope.
 
+### Packs for the usual mistakes in TypeScript
+
+`baseline = [...]` switches on shipped packs. These need `astEnabled = true` (the default) and ast-grep, and read `.ts`, `.tsx`, `.mts`, `.cts` and `.astro`:
+
+| Pack | Reports |
+|---|---|
+| `as-any` | `any` in every position: cast, annotation, generic argument, default |
+| `ts-suppress` | `@ts-ignore`, `@ts-expect-error` and `@ts-nocheck` where the compiler obeys them |
+| `no-stubs` | "not implemented", "TODO: implement" and similar in a comment, or in an error or response |
+| `eval-ban` | `eval`, `new Function` |
+| `non-null-assertions` | `x!` |
+| `swallowed-errors` | `.catch(() => {})`; a caught error that is only logged |
+| `no-console` | `console.*` |
+| `unawaited-work` | `forEach(async …)` |
+
+An empty `catch` is reported without a pack. Test files are left alone. The first four packs also have text rules, which still serve other file types and `astEnabled = false`; a text rule cannot tell code from a sentence. In `.astro` files the frontmatter, the scripts and the expressions in the markup are read, the markup itself is not. What needs types is not guessed: `any` that comes out of a library, a missing `await`, `x as Type`, `value || 5`, an incomplete `switch`.
+
+Do not copy shipped rules into `astRules`. An unchanged copy is loaded once; a changed one with the same ID is an error that names both files. Use `astDisable = ["rule-id"]` to switch one off, and an ID of your own for your version.
+
 Built-in stack policies are opt-in. Astryx projects that want Slopgate to reject imports from competing UI/design systems and styling engines can enable:
 
 ```toml
@@ -75,7 +94,7 @@ A project-owned JSON regex pack is supported:
 
 Regex rules are line-scoped text policies, not type checking. Compatible expressions use a linear engine; advanced expressions use a bounded compatibility engine. Evaluation/resource errors make the scan incomplete. Pattern semantics, path globs and positive/negative cases must be tested. Intentional ID collisions require a reviewed `ruleOverrides = ["rule-id"]` declaration; accidental overrides fail configuration.
 
-For structural rules, provision ast-grep and set `astEnabled = true` plus `astRules = "./rules/ast"`. The same selected files reach the structural engine regardless of language extension. Its inspection details show what was actually scanned; discovered files are not automatically analyzed by every rule. A configured missing rule directory is an error.
+For structural rules, provision ast-grep and set `astEnabled = true` plus `astRules = "./rules/ast"`. The same selected files reach the structural engine regardless of language extension. A rule is written for one language; for `.astro` files that language is `typescript`. Its inspection details show what was actually scanned; discovered files are not automatically analyzed by every rule. A configured missing rule directory is an error, and so is a configuration that enables no rule and no checker.
 
 ## Specialized checks
 

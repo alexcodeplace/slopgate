@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: <img> without width/height — causes layout shift (CLS) as it loads
 note: '{"severity":"high","category":"convention","resolution":"Reserve the footprint: add width and height attributes, or a CSS aspect-ratio / min-height (ANTI-SLOP UX §13). Use a framework <Image> that sets dimensions."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

@@ -3,6 +3,10 @@ language: typescript
 severity: error
 message: Focused test committed
 note: '{"severity":"critical","category":"test","resolution":"Remove .only before committing so the full test suite runs."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
 rule:
   any:
     - pattern: test.only($$$)

@@ -172,6 +172,17 @@ pub fn validate_registry(config: &ResolvedConfig, checkers: &[Checker]) -> Resul
     }
 }
 
+/// A configuration that asks for nothing would pass whatever the code looks like.
+fn asks_for_a_check(config: &ResolvedConfig) -> bool {
+    !config.patterns.is_empty()
+        || (config.ast_enabled && !config.ast_rule_dirs.is_empty())
+        || config
+            .checkers
+            .values()
+            .any(|cfg| cfg != &Value::Bool(false))
+        || !config.external_adapters.is_empty()
+}
+
 fn required(cfg: &Value) -> bool {
     cfg.get("required").and_then(Value::as_bool).unwrap_or(true)
 }
@@ -219,6 +230,12 @@ pub fn collect_violations(
     let mut result = CollectResult::default();
     if let Err(errors) = validate_registry(config, checkers) {
         result.errors = errors;
+        return result;
+    }
+    if !asks_for_a_check(config) {
+        result.errors.push(
+            "the configuration has no rule and no checker, so nothing would be checked; enable a baseline pack, rules, astEnabled or a checker".into(),
+        );
         return result;
     }
     let proposed = if mode == Mode::Staged {
@@ -824,7 +841,8 @@ mod tests {
 
     fn setup_repo(root: &Path) -> ResolvedConfig {
         fs::create_dir_all(root.join("src")).unwrap();
-        test_config(root, &fixture_toml())
+        // The text rules leave code to the structural rules only where those run.
+        test_config(root, &format!("astEnabled = false\n{}", fixture_toml()))
     }
 
     fn capture_stderr<F>(f: F) -> (GateResult, String)
@@ -836,6 +854,30 @@ mod tests {
         let result = f(&mut gate_stderr);
         let stderr = String::from_utf8(buf.into_inner()).unwrap();
         (result, stderr)
+    }
+
+    #[test]
+    fn a_configuration_without_any_check_is_incomplete() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.x"), "text\n").unwrap();
+        let empty = test_config(dir.path(), "astEnabled = false\n");
+        assert!(!asks_for_a_check(&empty));
+        let result = collect_violations(Mode::File, &empty, Tier::Fast, Some("src/a.x"), &[]);
+        assert!(result.errors[0].contains("no rule and no checker"));
+
+        let mut rule = empty.clone();
+        rule.patterns = crate::rules::packs::baseline_packs()["markers"].clone();
+        let mut structural = empty.clone();
+        structural.ast_enabled = true;
+        let mut checker = empty.clone();
+        checker.checkers.insert("tool".into(), Value::Bool(true));
+        for config in [rule, structural, checker] {
+            assert!(asks_for_a_check(&config));
+        }
+        let mut disabled = empty;
+        disabled.checkers.insert("tool".into(), Value::Bool(false));
+        assert!(!asks_for_a_check(&disabled));
     }
 
     #[test]

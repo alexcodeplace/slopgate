@@ -1,0 +1,23 @@
+id: as-any-cast-tsx
+language: tsx
+severity: error
+message: '`any` in a cast'
+note: '{"id":"as-any-cast","severity":"high","category":"convention","resolution":"Use a precise type or a discriminated narrowing."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: predefined_type
+  regex: ^any$
+  inside:
+    any:
+      - kind: as_expression
+      - kind: satisfies_expression
+      - kind: array_type
+        inside:
+          any:
+            - kind: as_expression
+            - kind: satisfies_expression

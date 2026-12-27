@@ -1,0 +1,21 @@
+id: promise-any-generic-tsx
+language: tsx
+severity: error
+message: '`Promise<any>` generic'
+note: '{"id":"promise-any-generic","severity":"high","category":"convention","resolution":"Return a precise promise type or Promise<unknown> with explicit narrowing."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: predefined_type
+  regex: ^any$
+  inside:
+    kind: type_arguments
+    inside:
+      kind: generic_type
+      has:
+        field: name
+        regex: ^Promise$

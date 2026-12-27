@@ -1,0 +1,16 @@
+id: console-call-tsx
+language: tsx
+severity: error
+message: 'console call in source'
+note: '{"id":"console-call","severity":"high","category":"convention","resolution":"Remove it, or use the logger of the project."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '^(?:(?:window|globalThis|self)\.)?console(?:\?\.|\.)\w+$'

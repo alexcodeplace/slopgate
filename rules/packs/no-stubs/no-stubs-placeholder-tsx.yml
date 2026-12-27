@@ -1,0 +1,32 @@
+id: no-stubs-placeholder-tsx
+language: tsx
+severity: error
+message: 'Stub / placeholder / not-implemented marker'
+note: '{"id":"no-stubs-placeholder","severity":"critical","category":"convention","resolution":"Implement the real behavior now; remove the placeholder."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  regex: '(?i)(?:in a real app|placeholder\s+(?:for now|implementation|impl|until)\b|TODO: ?implement|not implemented)'
+  any:
+    - kind: comment
+    - any:
+        - kind: string
+        - kind: template_string
+      inside:
+        any:
+          - kind: throw_statement
+          - kind: arguments
+            inside:
+              any:
+                - kind: new_expression
+                  has:
+                    field: constructor
+                    regex: '(?:Error|Response)$'
+                - kind: call_expression
+                  has:
+                    field: function
+                    regex: 'Error$'

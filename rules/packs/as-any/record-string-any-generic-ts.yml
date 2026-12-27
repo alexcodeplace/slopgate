@@ -1,0 +1,24 @@
+id: record-string-any-generic-ts
+language: typescript
+severity: error
+message: '`Record<string, any>` generic'
+note: '{"id":"record-string-any-generic","severity":"high","category":"convention","resolution":"Use a precise value type, Record<string, unknown>, or a validated schema type."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: predefined_type
+  regex: ^any$
+  inside:
+    kind: type_arguments
+    inside:
+      kind: generic_type
+      has:
+        field: name
+        regex: ^Record$

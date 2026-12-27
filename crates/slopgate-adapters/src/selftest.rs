@@ -264,6 +264,16 @@ const PARSER_FIXTURES: &[ParserFixture<'_>] = &[
     },
 ];
 
+/// The ID under which a rule's findings are reported. Rules that are the same policy for
+/// several languages share one, see `parse_ast_grep_json`.
+fn reported_rule_id(yml_text: &str) -> Option<String> {
+    let shared = regex::Regex::new(r#"(?m)^note: '\{"id":"([^"]+)""#).ok()?;
+    match shared.captures(yml_text) {
+        Some(captures) => Some(captures[1].to_string()),
+        None => extract_ast_rule_id(yml_text),
+    }
+}
+
 fn extract_ast_rule_id(yml_text: &str) -> Option<String> {
     let re = regex::Regex::new(r"(?m)^id:\s*(\S+)").ok()?;
     re.captures(yml_text).map(|c| c[1].to_string())
@@ -376,10 +386,17 @@ pub fn run_self_test(config: &ResolvedConfig) -> i32 {
     }
 
     let baseline_ast = baseline_ast_dir();
+    // The rules of a pack are proven by the shipped fixtures, not by those of a project.
+    let packs = crate::init::run::engine_root().join("rules/packs");
+    let uses_shipped_fixtures = config
+        .fixtures_dirs
+        .iter()
+        .all(|path| path.contains("rules/baseline/fixtures"));
     let project_ast_dirs: Vec<&str> = config
         .ast_rule_dirs
         .iter()
         .filter(|d| **d != baseline_ast && Path::new(d).exists())
+        .filter(|d| uses_shipped_fixtures || !Path::new(d).starts_with(&packs))
         .map(String::as_str)
         .collect();
 
@@ -411,7 +428,7 @@ pub fn run_self_test(config: &ResolvedConfig) -> i32 {
                         continue;
                     }
                 };
-                let id = extract_ast_rule_id(&text);
+                let id = reported_rule_id(&text);
                 let Some(id) = id else {
                     eprint(&format!("FAIL ast {name}: no \"id:\" line"));
                     failed += 1;
@@ -441,7 +458,11 @@ pub fn run_self_test(config: &ResolvedConfig) -> i32 {
         }
     }
 
-    if !required_project_rules.is_empty() {
+    let has_contract = config
+        .fixtures_dirs
+        .iter()
+        .any(|directory| Path::new(directory).join("expectations.json").is_file());
+    if has_contract || !required_project_rules.is_empty() {
         let contracts: Vec<_> = config
             .fixtures_dirs
             .iter()
@@ -589,11 +610,16 @@ mod tests {
         ];
 
         let baseline = baseline_packs();
+        let structural = slopgate_core::rules::packs::structural_packs();
         let ux = ux_packs();
         let mut patterns: Vec<Pattern> = Vec::new();
         for name in BASELINE {
-            if let Some(pack) = baseline.get(*name) {
-                patterns.extend(pack.iter().cloned());
+            for mut rule in baseline.get(*name).cloned().unwrap_or_default() {
+                if let Some(files) = structural.get(*name) {
+                    let excluded = rule.exclude_globs.get_or_insert_default();
+                    excluded.extend(files.iter().cloned());
+                }
+                patterns.push(rule);
             }
         }
         let mut ux_ast_severity: BTreeMap<String, String> = BTreeMap::new();
@@ -628,13 +654,20 @@ mod tests {
         if repo.join("rules/ux/ast").is_dir() {
             ast_rule_dirs.push(repo.join("rules/ux/ast").to_string_lossy().into_owned());
         }
+        for name in structural.keys() {
+            let pack = repo.join("rules/packs").join(name);
+            ast_rule_dirs.push(pack.to_string_lossy().into_owned());
+        }
 
         ResolvedConfig {
             repo_root: repo.to_string_lossy().into_owned(),
             config_dir: repo.to_string_lossy().into_owned(),
             roots,
             roots_rel,
-            exts: [".ts", ".tsx"].iter().map(|s| s.to_string()).collect(),
+            exts: [".ts", ".tsx", ".astro"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             skip_dirs: ["node_modules"].iter().map(|s| s.to_string()).collect(),
             patterns,
             ast_rule_dirs,
@@ -667,6 +700,7 @@ mod tests {
                 .values()
                 .flat_map(|p| p.ast_ids.iter().cloned())
                 .collect(),
+            source_views: crate::source_views::SOURCE_VIEWS.to_vec(),
         }
     }
 
@@ -676,6 +710,7 @@ mod tests {
             ("rules/baseline/fixtures", "rules/baseline/fixtures"),
             ("rules/baseline/ast", "rules/baseline/ast"),
             ("rules/ux/ast", "rules/ux/ast"),
+            ("rules/packs", "rules/packs"),
         ];
         for (from, to) in pairs {
             let from_path = src.join(from);
@@ -696,6 +731,42 @@ mod tests {
             || slopgate_repo_with_fixtures()
                 .join("node_modules/.bin/ast-grep")
                 .exists()
+    }
+
+    /// ast-grep has a grammar of its own for files with markup, so most rules exist twice.
+    #[test]
+    fn a_policy_is_the_same_rule_in_both_grammars() {
+        let packs = slopgate_repo_with_fixtures().join("rules/packs");
+        let folders: Vec<String> = fs::read_dir(&packs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let structural = slopgate_core::rules::packs::structural_packs();
+        assert_eq!(folders.len(), structural.len());
+        for pack in structural.keys() {
+            for entry in fs::read_dir(packs.join(pack)).unwrap() {
+                let path = entry.unwrap().path();
+                let text = fs::read_to_string(&path).unwrap();
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                assert_eq!(extract_ast_rule_id(&text).as_deref(), Some(name));
+                let Some(policy) = name.strip_suffix("-tsx") else {
+                    assert!(name.ends_with("-ts"), "{name}");
+                    continue;
+                };
+                assert_eq!(reported_rule_id(&text).as_deref(), Some(policy));
+                let twin = fs::read_to_string(path.with_file_name(format!("{policy}-ts.yml")));
+                let twin = twin.unwrap_or_else(|error| panic!("{policy}-ts: {error}"));
+                // `<T>value` is an assertion in one grammar and an element in the other.
+                if ["as-any-cast", "explicit-any-annotation"].contains(&policy) {
+                    continue;
+                }
+                let policy_of = |text: &str| -> String {
+                    let start = text.find("ignores:").unwrap();
+                    text[start..].to_string()
+                };
+                assert_eq!(policy_of(&text), policy_of(&twin), "{policy}");
+            }
+        }
     }
 
     #[test]
@@ -793,6 +864,7 @@ mod tests {
             gate: resolved.gate,
             ux_ast_severity: resolved.ux_ast_severity,
             ux_ast_all: resolved.ux_ast_all,
+            source_views: vec![],
         }
     }
 
@@ -883,6 +955,7 @@ mod tests {
             },
             ux_ast_severity: BTreeMap::new(),
             ux_ast_all: HashSet::new(),
+            source_views: vec![],
         };
         let code = run_self_test(&config);
         assert_eq!(code, 1, "broken canary must fail self-test");

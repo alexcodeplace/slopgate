@@ -15,10 +15,12 @@
       "implementation": [
         "crates/slopgate-core/src/enumerate.rs",
         "crates/slopgate-core/src/ast_engine.rs",
+        "crates/slopgate-core/src/source_view.rs",
         "hooks/edit-hook.sh"
       ],
       "tests": [
-        "tests/acceptance/test_universal.py#test_regex_all_languages_and_test_files_have_same_gate_contract"
+        "tests/acceptance/test_universal.py#test_regex_all_languages_and_test_files_have_same_gate_contract",
+        "tests/acceptance/test_universal.py#test_structural_packs_read_code_and_not_prose_in_every_kind_of_file"
       ]
     },
     "SG-ARCH-003": {
@@ -68,6 +70,8 @@
       ],
       "tests": [
         "tests/acceptance/test_universal.py#test_missing_source_and_invalid_regex_are_not_clean",
+        "tests/acceptance/test_universal.py#test_a_configuration_that_checks_nothing_is_incomplete",
+        "tests/acceptance/test_universal.py#test_a_missing_rule_folder_is_incomplete_and_an_empty_one_of_a_new_project_is_not",
         "tests/acceptance/test_universal.py#test_partial_gate_configuration_preserves_unspecified_default_tier",
         "tests/acceptance/test_universal.py#test_invalid_ux_configuration_does_not_silently_disable_rules"
       ]
@@ -102,7 +106,8 @@
         "crates/slopgate-core/src/rules/packs.rs"
       ],
       "tests": [
-        "crates/slopgate-core/src/regex_engine.rs#regex_compat_matches_js_oracle"
+        "crates/slopgate-core/src/regex_engine.rs#regex_compat_matches_js_oracle",
+        "crates/slopgate-core/src/config.rs#text_rules_leave_files_to_the_structural_rules_of_their_pack"
       ]
     },
     "SG-TEST-001": {

@@ -1,0 +1,36 @@
+id: explicit-any-annotation-ts
+language: typescript
+severity: error
+message: '`any` as a type'
+note: '{"id":"explicit-any-annotation","severity":"high","category":"convention","resolution":"Use a precise type, unknown plus narrowing, or a generic constraint."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: predefined_type
+  regex: ^any$
+  not:
+    inside:
+      any:
+        - kind: as_expression
+        - kind: satisfies_expression
+        - kind: array_type
+          inside:
+            any:
+              - kind: as_expression
+              - kind: satisfies_expression
+        - kind: type_arguments
+          inside:
+            kind: type_assertion
+        - kind: type_arguments
+          inside:
+            kind: generic_type
+            has:
+              field: name
+              regex: ^(?:Array|Promise|Record)$

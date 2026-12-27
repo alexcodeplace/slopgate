@@ -253,7 +253,11 @@ pub fn list_source_files(
                     if !applicable(ctx, &rel) {
                         continue;
                     }
-                    validate_source(&root, &rel)?;
+                    // The walk starts below the repository and follows no link, so only a link
+                    // or a special file can turn out to be something else.
+                    if !entry.file_type().is_file() {
+                        validate_source(&root, &rel)?;
+                    }
                     selected.push(rel);
                     if selected.len() > 1_000_000 {
                         return Err("source enumeration exceeds one million files".into());

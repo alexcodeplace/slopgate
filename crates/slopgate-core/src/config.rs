@@ -1,9 +1,10 @@
 //! Native TOML config resolver — mirrors `src/config.mjs` `resolveConfig`.
 
 use crate::rules::packs::{self, Pattern, UxPack};
+use crate::source_view::SourceView;
 use indexmap::IndexMap;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub struct ResolvedConfig {
     pub gate: GateAllow,
     pub ux_ast_severity: BTreeMap<String, String>,
     pub ux_ast_all: HashSet<String>,
+    /// Supplied by the composition root, like the checkers.
+    pub source_views: Vec<SourceView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,12 +248,21 @@ fn resolve_inner(
     let baseline_packs = packs::baseline_packs();
     let stack_packs = packs::stack_packs();
     let ux_packs = packs::ux_packs();
+    let structural_packs = packs::structural_packs();
+    let ast_enabled = raw.ast_enabled.unwrap_or(true);
+    let engine = crate::assets::engine_root();
 
     let mut patterns: Vec<Pattern> = Vec::new();
+    let mut pack_ast_dirs: Vec<PathBuf> = Vec::new();
 
     for name in &raw.baseline {
-        let Some(pack) = baseline_packs.get(name) else {
-            let known: Vec<&String> = baseline_packs.keys().collect();
+        let text = baseline_packs.get(name);
+        let structural = structural_packs.get(name);
+        if text.is_none() && structural.is_none() {
+            let known: BTreeSet<&String> = baseline_packs
+                .keys()
+                .chain(structural_packs.keys())
+                .collect();
             return Err(format!(
                 "slopgate: unknown baseline pack \"{name}\" (known: {})",
                 known
@@ -259,8 +271,21 @@ fn resolve_inner(
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
-        };
-        patterns.extend(pack.iter().cloned());
+        }
+        if text.is_none() && !ast_enabled {
+            return Err(format!(
+                "slopgate: baseline pack \"{name}\" has only structural rules, but astEnabled is false"
+            ));
+        }
+        let mut rules = text.cloned().unwrap_or_default();
+        if let (Some(files), true) = (structural, ast_enabled) {
+            pack_ast_dirs.push(engine.join("rules/packs").join(name));
+            for rule in &mut rules {
+                let excluded = rule.exclude_globs.get_or_insert_default();
+                excluded.extend(files.iter().cloned());
+            }
+        }
+        patterns.extend(rules);
     }
 
     for name in &raw.stack {
@@ -282,6 +307,12 @@ fn resolve_inner(
     for rel_path in &raw.rules {
         let abs = resolve_path(&config_dir, rel_path);
         let pack = packs::load_project_pack(&abs)?;
+        if pack.values().all(Vec::is_empty) {
+            return Err(format!(
+                "slopgate: project rule pack \"{}\" contains no rule",
+                abs.display()
+            ));
+        }
         for (pack_name, patterns_in) in &pack {
             for p in patterns_in {
                 check_pattern(p, check)
@@ -355,6 +386,9 @@ fn resolve_inner(
         }
     }
     let patterns: Vec<Pattern> = by_id.into_values().collect();
+    // A reviewed override replaces the policy, so its structural rule is off as well.
+    let mut ast_disable: HashSet<String> = raw.ast_disable.into_iter().collect();
+    ast_disable.extend(raw.rule_overrides);
 
     for (id, adapter) in &raw.adapters {
         adapter.validate(id)?;
@@ -362,8 +396,10 @@ fn resolve_inner(
     if raw.checker_concurrency.is_some_and(|n| n == 0 || n > 64) {
         return Err("slopgate: checkerConcurrency must be 1..64".into());
     }
-    let engine = crate::assets::engine_root();
     let mut ast_rule_dirs = vec![engine.join("rules/baseline/ast")];
+    pack_ast_dirs.sort();
+    pack_ast_dirs.dedup();
+    ast_rule_dirs.extend(pack_ast_dirs);
     let mut project_ast_dirs = Vec::new();
     if let Some(ast_rules) = &raw.ast_rules {
         let abs = resolve_path(&config_dir, ast_rules);
@@ -466,9 +502,9 @@ fn resolve_inner(
         ast_rule_dirs: ast_rule_dirs.into_iter().map(path_to_string).collect(),
         checkers,
         external_adapters: raw.adapters,
-        ast_enabled: raw.ast_enabled.unwrap_or(true),
+        ast_enabled,
         ast_binary,
-        ast_disable: raw.ast_disable.into_iter().collect(),
+        ast_disable,
         baseline_path,
         suppressions_path,
         fixtures_dirs,
@@ -479,6 +515,7 @@ fn resolve_inner(
         },
         ux_ast_severity,
         ux_ast_all: ux_ast_all_ids(),
+        source_views: vec![],
     })
 }
 
@@ -672,6 +709,44 @@ mod tests {
             sorted_strs(&js["gate"]["staged"]),
             sorted_set(&rust.gate.staged)
         );
+    }
+
+    #[test]
+    fn text_rules_leave_files_to_the_structural_rules_of_their_pack() {
+        let pack = "baseline = [\"as-any\"]\n";
+        let both = resolve_config_str(pack).unwrap();
+        assert!(both.ast_rule_dirs.iter().any(|dir| dir.ends_with("as-any")));
+        let text_only = resolve_config_str(&format!("astEnabled = false\n{pack}")).unwrap();
+        assert_eq!(both.patterns.len(), text_only.patterns.len());
+        for (rule, alone) in both.patterns.iter().zip(&text_only.patterns) {
+            let excluded = |rule: &Pattern| {
+                let globs = rule.exclude_globs.clone().unwrap_or_default();
+                crate::glob::path_matches_globs("src/a.ts", &globs)
+            };
+            assert!(excluded(rule), "{}", rule.id);
+            assert!(!excluded(alone), "{}", rule.id);
+        }
+    }
+
+    #[test]
+    fn a_structural_pack_without_the_structural_engine_errors() {
+        let pack = "baseline = [\"no-console\"]\n";
+        assert!(resolve_config_str(pack).is_ok());
+        let error = resolve_config_str(&format!("astEnabled = false\n{pack}")).unwrap_err();
+        assert!(error.contains("only structural rules"), "{error}");
+    }
+
+    #[test]
+    fn a_project_rule_pack_without_a_rule_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp_file(&dir.path().join("rules.json"), r#"{"project": []}"#);
+        write_temp_file(
+            &dir.path().join("config.toml"),
+            "rules = [\"./rules.json\"]\n",
+        );
+        let path = dir.path().join("config.toml");
+        let error = resolve_config(&path.to_string_lossy()).unwrap_err();
+        assert!(error.contains("contains no rule"), "{error}");
     }
 
     #[test]

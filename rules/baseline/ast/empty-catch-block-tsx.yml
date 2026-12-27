@@ -2,9 +2,14 @@ id: empty-catch-block-tsx
 language: tsx
 severity: error
 message: Empty catch block swallows error silently
-note: '{"severity":"high","category":"convention","resolution":"Handle or rethrow. Minimum: log with context (console.error). Comment-only bodies count as empty."}'
+note: '{"severity":"high","category":"convention","resolution":"Rethrow, return a named failure, or end the operation. A comment or a log line does not handle an error."}'
+files:
+  - '**/*.tsx'
 rule:
-  pattern: 'try { $A } catch ($E) {}'
+  kind: catch_clause
+  has:
+    field: body
+    regex: '^\{(?:\s|//[^\n]*\n|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*\}$'
 ignores:
   - '**/*.test.ts'
   - '**/*.test.tsx'

@@ -1,0 +1,16 @@
+id: non-null-assertion-ts
+language: typescript
+severity: error
+message: '`!` claims that a value is there'
+note: '{"id":"non-null-assertion","severity":"high","category":"convention","resolution":"Handle the missing value: return early, throw with a reason, or use ?. and ??."}'
+files:
+  - '**/*.ts'
+  - '**/*.mts'
+  - '**/*.cts'
+  - '**/*.astro'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: non_null_expression

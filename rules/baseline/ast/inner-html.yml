@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: innerHTML / insertAdjacentHTML / dangerouslySetInnerHTML — XSS surface
 note: '{"severity":"high","category":"security","resolution":"Build DOM via safe APIs or sanitize with isomorphic-dompurify."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - pattern: $X.innerHTML = $$$

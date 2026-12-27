@@ -1,0 +1,10 @@
+{
+  "as-any": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "ts-suppress": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "no-stubs": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "eval-ban": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "non-null-assertions": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "swallowed-errors": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "no-console": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"],
+  "unawaited-work": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.astro"]
+}

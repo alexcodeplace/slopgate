@@ -9,6 +9,7 @@
 use super::loadable_rules::last_change;
 use crate::glob::StarGlob;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -20,13 +21,19 @@ const BLANK: [char; 2] = [' ', '\t'];
 
 /// Every configured rule file with its unchanged text.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct RuleFiles(Vec<RuleFile>);
+pub(super) struct RuleFiles {
+    files: Vec<RuleFile>,
+    /// How many files were left out because another one has the same rule.
+    copies: usize,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RuleFile {
     /// Distinct for each file. It keeps the file's own name, which ast-grep gives to a
     /// rule without an identifier.
     pub path: PathBuf,
+    /// Where the file is, for messages.
+    source: PathBuf,
     pub text: String,
     /// Makes two readings equal only if nothing wrote the file between them.
     last_change: String,
@@ -59,23 +66,59 @@ impl RuleFiles {
                 let name = entry.path().strip_prefix(directory).ok()?;
                 rules.push(RuleFile {
                     path: Path::new(&index.to_string()).join(name),
+                    source: entry.path().to_path_buf(),
                     text,
                     last_change,
                 });
             }
         }
-        (!rules.is_empty()).then_some(Self(rules))
+        (!rules.is_empty()).then_some(Self {
+            files: rules,
+            copies: 0,
+        })
+    }
+
+    /// ast-grep stops when two rules have one ID. A project that copied a shipped rule asks
+    /// for it twice, which is the same as once. Two different rules are a decision that
+    /// nobody made, so that is an error.
+    pub fn without_copies(self) -> Result<Self, String> {
+        let mut files: Vec<RuleFile> = Vec::with_capacity(self.files.len());
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut copies = self.copies;
+        for rule in self.files {
+            if let Some(id) = rule_id(&rule.text) {
+                if let Some(first) = by_id.get(id).map(|index| &files[*index]) {
+                    if first.text == rule.text {
+                        copies += 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "Duplicate rule id {id:?}: {} and {} are different rules. Delete one of them, or give yours an ID of its own. A shipped rule needs no copy, and astDisable = [{id:?}] switches it off",
+                        first.source.display(),
+                        rule.source.display()
+                    ));
+                }
+                by_id.insert(id.to_string(), files.len());
+            }
+            files.push(rule);
+        }
+        Ok(Self { files, copies })
     }
 
     pub fn files(&self) -> &[RuleFile] {
-        &self.0
+        &self.files
+    }
+
+    /// Whether loading the directories themselves would find a rule twice.
+    pub fn has_copies(&self) -> bool {
+        self.copies > 0
     }
 
     /// Differs whenever a rule is added, removed, renamed or edited, but not between two
     /// checkouts of the same rules.
     pub fn digest(&self) -> [u8; 32] {
         let mut digest = Sha256::new();
-        for rule in &self.0 {
+        for rule in &self.files {
             for part in [
                 rule.path.as_os_str().as_encoded_bytes(),
                 rule.text.as_bytes(),
@@ -100,9 +143,15 @@ impl RuleFiles {
             let can_apply = |rule: &&RuleFile| {
                 single_document(&rule.text).is_none_or(|rule| may_apply(rule, targets))
             };
-            self.0.iter().filter(can_apply).collect()
+            self.files.iter().filter(can_apply).collect()
         })
     }
+}
+
+/// The ID a rule gives itself. ast-grep names a rule without one after its file.
+fn rule_id(rule: &str) -> Option<&str> {
+    let value = rule.lines().find_map(|line| line.strip_prefix("id:"))?;
+    value.starts_with(BLANK).then(|| string(value))?
 }
 
 /// The file's only YAML document, without its start marker.
@@ -499,6 +548,26 @@ mod tests {
         assert_eq!(RuleFiles::read(&["missing-directory".into()]), None);
         let (_keep, empty) = rules(&[("README.md", "not a rule")]);
         assert_eq!(RuleFiles::read(&empty), None);
+    }
+
+    #[test]
+    fn a_copy_of_a_rule_is_the_same_rule_and_another_rule_with_its_id_is_an_error() {
+        let read = |first: &str, second: &str| {
+            let (_keep, mut directories) = rules(&[("a.yml", first)]);
+            let (_keep, more) = rules(&[("b.yml", second), ("c.yml", "id: c\n")]);
+            directories.extend(more);
+            RuleFiles::read(&directories).unwrap().without_copies()
+        };
+        let copied = read("id: a # x\nrule: 1\n", "id: a # x\nrule: 1\n").unwrap();
+        assert!(copied.has_copies());
+        assert_eq!(copied.files().len(), 2);
+        let error = read("id: 'a'\nrule: 1\n", "id: a\nrule: 2\n").unwrap_err();
+        for part in ["Duplicate rule id \"a\"", "a.yml", "b.yml", "astDisable"] {
+            assert!(error.contains(part), "{error}");
+        }
+        // Without an ID ast-grep uses the file name, which it can judge itself.
+        let unnamed = read("rule: 1\n", "rule: 1\n").unwrap();
+        assert!(!unnamed.has_copies());
     }
 
     /// A rule could be broken, repaired while ast-grep loads it, and broken again.
