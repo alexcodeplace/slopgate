@@ -18,11 +18,11 @@ A commit check of the staged files cannot see one thing: an unchanged file that 
 
 **Comments do not switch it off.** `eslint-disable` is ignored through oxlint's option `respectEslintDisableDirectives`. `oxlint-disable` has no such option, so the comment itself is the finding `oxlint/disable-comment`, in every file oxlint reads. An exception belongs in the reviewed suppressions.
 
-**Nothing twice, nothing taken back.** After a complete run a checker may withdraw a finding of the shared engines that it reports itself on the same line. Its silence withdraws nothing. No shipped rule guesses what needs types, so an edit reports nothing that the commit takes back.
+**Nothing twice, nothing taken back.** After a complete run a checker may withdraw a finding of the shared engines that it reports itself on the same line, at least as severely. A more severe one stays, so a rule set to `warn` does not weaken the gate. Its silence withdraws nothing. No shipped rule guesses what needs types, so an edit reports nothing that the commit takes back.
 
 **Threads.** `checkerConcurrency` limits oxlint through `--threads` and oxlint-tsgolint, which has no option, through `GOMAXPROCS`. Both can work at once, so the bound holds for each of them.
 
-**Limits.** An oxlint-tsgolint that ends with success and prints nothing cannot be told from clean code: the count of rules in oxlint's report is taken before linting, and no other field says that a rule with types ran. `value || 5` on a plain number is not seen by any rule, because `prefer-nullish-coalescing` looks only at values that can be null or undefined. oxlint reads the scripts of `.astro` files but not the expressions in their markup, so these files stay with the packs. A `tsconfig.json` that TypeScript 7 rejects, for example with `baseUrl` or `moduleResolution: node10`, always ends incomplete.
+**Limits.** oxlint skips files with `.min.`, `-min.` or `_min.` in their name, also when they are named to it, and has no option against it. They are not passed on, and the result says how many were not checked. An oxlint-tsgolint that ends with success and prints nothing cannot be told from clean code: the count of rules in oxlint's report is taken before linting, and no other field says that a rule with types ran. `value || 5` on a plain number is not seen by any rule, because `prefer-nullish-coalescing` looks only at values that can be null or undefined. oxlint reads the scripts of `.astro` files but not the expressions in their markup, so these files stay with the packs. A `tsconfig.json` that TypeScript 7 rejects, for example with `baseUrl` or `moduleResolution: node10`, always ends incomplete.
 
 ## Compatibility
 

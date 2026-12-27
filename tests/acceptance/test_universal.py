@@ -807,6 +807,9 @@ sys.exit(1 if found else 0)
         self.config('baseline = ["as-any"]\n' + self.OXLINT_RULES + '"typescript/prefer-nullish-coalescing" = "error"\n', native_ast=True)
         fast = sorted((v["line"], v["id"]) for v in self.scan(1, tier="fast", timeout=60)["violations"])
         self.assertEqual(fast, [(5, "oxlint/typescript/no-explicit-any")])
+        # oxlint skips such a name without a word, which must be said and must not stop the scan.
+        self.write("src/vendor.min.js", "export const a = 1;\n")
+        self.assertIn("1 file(s) not checked", self.gate("--file", "src/vendor.min.js", expected=0, timeout=60).stderr)
         found = sorted((v["line"], v["id"]) for v in self.scan(1, timeout=60)["violations"])
         self.assertEqual(found, [(4, "oxlint/typescript/no-floating-promises"), *fast, (6, "oxlint/typescript/prefer-nullish-coalescing")])
         # A commit of this file alone knows the types of the file it imports.

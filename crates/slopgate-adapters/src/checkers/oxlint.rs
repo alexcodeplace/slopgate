@@ -13,6 +13,7 @@ use slopgate_core::config::ResolvedConfig;
 use slopgate_core::enumerate::is_test_file;
 use slopgate_core::process::MAX_FILE_ARGUMENT_BYTES;
 use slopgate_core::report::Violation;
+use slopgate_core::severity::{CRITICAL, HIGH, INFO, LOW, MEDIUM};
 use slopgate_core::temp::with_temp_dir;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -28,6 +29,10 @@ const DISABLE_COMMENT: &str = "disable-comment";
 /// Older versions drop what their rules with types found when ignore files are off, and still
 /// count these rules as run.
 const OLDEST_VERSION: (u64, u64) = (1, 76);
+
+/// oxlint takes a file with one of these in its name for generated code and skips it, even
+/// when it is named on the command line. It has no option to read such a file.
+const MINIFIED: &[&str] = &[".min.", "-min.", "_min."];
 
 /// Shipped structural rules that say the same as a rule of oxlint. Only a finding on the same
 /// line is a duplicate. No structural rule guesses what needs types, so the silence of oxlint
@@ -213,6 +218,11 @@ fn reads(file: &str) -> bool {
     EXTENSIONS.iter().any(|extension| file.ends_with(extension)) && !is_test_file(file)
 }
 
+fn is_minified(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    MINIFIED.iter().any(|part| name.contains(part))
+}
+
 pub fn run(config: &ResolvedConfig, cfg: &Value, opts: CheckerRunOpts<'_>) -> CheckerRunResult {
     check(config, cfg, opts).unwrap_or_else(|error| CheckerRunResult {
         errors: vec![error],
@@ -234,9 +244,19 @@ fn check(
     let with_types = !types_wait && local_bin(repo, "tsgolint").is_some();
     let mut files = opts.files.unwrap_or_default().to_vec();
     files.retain(|file| reads(file));
+    let named = files.len();
+    files.retain(|file| !is_minified(file));
+    let mut warnings = Vec::new();
+    if files.len() < named {
+        warnings.push(format!(
+            "{} file(s) not checked, because oxlint skips names with .min., -min. or _min.",
+            named - files.len()
+        ));
+    }
     if files.is_empty() {
+        warnings.push("no file for oxlint among the sources".into());
         return Ok(CheckerRunResult {
-            warnings: vec!["no file for oxlint among the sources".into()],
+            warnings,
             ..Default::default()
         });
     }
@@ -298,7 +318,10 @@ fn check(
     .map_err(|error| format!("temporary workspace: {error}"))??;
 
     // What oxlint did find stays valid when it could not check everything.
-    let mut result = CheckerRunResult::default();
+    let mut result = CheckerRunResult {
+        warnings,
+        ..Default::default()
+    };
     // A rule that needs types is left out without a word when there are none.
     let ran = reports.iter().map(|(_, rules)| *rules).min().unwrap_or(0);
     if ran < enabled.len() {
@@ -400,17 +423,30 @@ fn batches(files: &[String]) -> Vec<&[String]> {
     batches
 }
 
-/// Leaves out the structural findings that oxlint reports as well.
-pub fn keep_shared(own: &[Violation], mut shared: Vec<Violation>) -> Vec<Violation> {
-    let reported: HashSet<(&str, u32, &str)> = own
+/// A smaller number is more severe.
+fn rank(severity: &str) -> usize {
+    [CRITICAL, HIGH, MEDIUM, LOW, INFO]
         .iter()
-        .map(|finding| (&*finding.file, finding.line, bare_name(&finding.id)))
+        .position(|known| *known == severity)
+        .unwrap_or(usize::MAX)
+}
+
+/// Leaves out the structural findings that oxlint reports as well. One that is more severe
+/// stays, because the gate may block for it and not for the finding of oxlint.
+pub fn keep_shared(own: &[Violation], mut shared: Vec<Violation>) -> Vec<Violation> {
+    let reported: HashMap<(&str, u32, &str), usize> = own
+        .iter()
+        .map(|finding| {
+            let place = (&*finding.file, finding.line, bare_name(&finding.id));
+            (place, rank(&finding.severity))
+        })
         .collect();
     shared.retain(|finding| {
         !SAME
             .iter()
             .filter(|(_, ids)| ids.contains(&finding.id.as_str()))
-            .any(|(rule, _)| reported.contains(&(finding.file.as_str(), finding.line, *rule)))
+            .filter_map(|(rule, _)| reported.get(&(finding.file.as_str(), finding.line, *rule)))
+            .any(|own| *own <= rank(&finding.severity))
     });
     shared
 }
@@ -644,5 +680,46 @@ echo "{\"diagnostics\":[],\"number_of_files\":1,\"number_of_rules\":$rules}""#;
                 place("for-each-async", 5),
             ]
         );
+    }
+
+    #[test]
+    fn a_more_severe_structural_finding_stays() {
+        let finding = |id: &str, severity: &str| Violation {
+            id: id.into(),
+            severity: severity.into(),
+            category: "convention".into(),
+            file: "a.ts".into(),
+            line: 1,
+            full_line: String::new(),
+            text: String::new(),
+            resolution: String::new(),
+            engine: "ast".into(),
+        };
+        for (own, shared, stays) in [
+            ("medium", "high", true),
+            ("high", "critical", true),
+            ("high", "high", false),
+            ("high", "medium", false),
+        ] {
+            let own = [finding("oxlint/no-eval", own)];
+            let kept = keep_shared(&own, vec![finding("eval-dynamic-code", shared)]);
+            assert_eq!(!kept.is_empty(), stays, "{own:?} {shared}");
+        }
+    }
+
+    #[test]
+    fn names_that_oxlint_skips_are_known() {
+        for file in ["a/x.min.js", "x-min.ts", "x_min.mjs", "a.min.b.ts"] {
+            assert!(is_minified(file), "{file}");
+        }
+        for file in [
+            "min.ts",
+            "admin.ts",
+            "x-min-y.ts",
+            "X.MIN.js",
+            "a.min.d/x.ts",
+        ] {
+            assert!(!is_minified(file), "{file}");
+        }
     }
 }
