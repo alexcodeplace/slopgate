@@ -98,7 +98,7 @@ For structural rules, provision ast-grep and set `astEnabled = true` plus `astRu
 
 ## Specialized checks
 
-Built-ins include `tsc`, `cargo-check`, Knip, dependency-cruiser, jscpd, type-coverage, leakscan, ShellCheck, actionlint, typos and diff-shape. The exact configured IDs/scopes are listed by `capabilities` and `doctor`.
+Built-ins include `tsc`, `cargo-check`, Knip, oxlint, dependency-cruiser, jscpd, type-coverage, leakscan, ShellCheck, actionlint, typos and diff-shape. The exact configured IDs/scopes are listed by `capabilities` and `doctor`.
 
 ```toml
 [checkers.tsc]
@@ -113,6 +113,25 @@ timeout = 120
 ```
 
 TypeScript resolves project scope through the selected compiler and checks its configured projects, not just changed files. Empty or unresolved scope cannot silently pass. Reference-containing projects require explicit `build = true`, selecting TypeScript reference/build semantics; build output and build-info topology remain TypeScript-owned in that mode. Cargo checks the configured workspace offline and locked; provision dependencies first. Required checks default to required. An explicit optional check (`required = false`) may fail without blocking, but that outcome remains visible.
+
+oxlint adds what needs types. Install `oxlint` and `oxlint-tsgolint` in the project and name every rule here; oxlint's own configuration files are not read:
+
+```toml
+[checkers.oxlint.rules]
+"typescript/no-explicit-any" = "error"
+"typescript/no-non-null-assertion" = "error"
+"typescript/no-unsafe-type-assertion" = "error"
+"typescript/no-unsafe-assignment" = "error"
+"typescript/no-unsafe-member-access" = "error"
+"typescript/no-floating-promises" = "error"
+"typescript/no-misused-promises" = "error"
+"typescript/prefer-nullish-coalescing" = "error"
+"typescript/switch-exhaustiveness-check" = "error"
+```
+
+`error` is reported as `high`, `warn` as `medium`. An edit (`--file`) is read alone and without types. A commit (`--staged`) reads its own files with types. `scan --scope repo` reads every JavaScript and TypeScript file below the roots that `exts` admits, with types; run it in CI, because only it sees that a changed type breaks a file that did not change.
+
+oxlint 1.76 or newer is needed. An older or missing oxlint, a rule that did not run, an unknown rule and a file that does not parse are incomplete, not clean. Test files are left alone, and `.astro` files are left to the packs. `eslint-disable` comments are ignored; an `oxlint-disable` comment is itself reported as `oxlint/disable-comment`. A finding of a pack is dropped when oxlint reports the same mistake on the same line.
 
 The [adapter protocol](docs/adapter-protocol.md) documents executable integrations, scopes, tiers, validation, resource limits and exact fixture contracts.
 

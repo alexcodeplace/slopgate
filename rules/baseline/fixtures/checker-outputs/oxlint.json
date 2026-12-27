@@ -1,0 +1,114 @@
+{
+  "diagnostics": [
+    {
+      "message": "Unexpected `any`. Specify a different type.",
+      "code": "typescript(no-explicit-any)",
+      "severity": "error",
+      "url": "https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-explicit-any.html",
+      "help": "Use `unknown` instead, this will force you to explicitly, and safely, assert the type is correct.",
+      "filename": "src/a.ts",
+      "labels": [
+        {
+          "span": {
+            "offset": 119,
+            "length": 3,
+            "line": 5,
+            "column": 12
+          }
+        }
+      ]
+    },
+    {
+      "message": "Unexpected console statement.",
+      "code": "eslint(no-console)",
+      "severity": "warning",
+      "url": "https://oxc.rs/docs/guide/usage/linter/rules/eslint/no-console.html",
+      "help": "Delete this console statement.",
+      "filename": "src/a.ts",
+      "labels": [
+        {
+          "span": {
+            "offset": 160,
+            "length": 11,
+            "line": 7,
+            "column": 3
+          }
+        }
+      ]
+    },
+    {
+      "message": "Promises must be awaited, add void operator to ignore.",
+      "code": "typescript(no-floating-promises)",
+      "severity": "error",
+      "url": "https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-floating-promises.html",
+      "help": "The promise must end with a call to .catch, or end with a call to .then with a rejection handler, or be explicitly marked as ignored with the `void` operator.",
+      "filename": "src/a.ts",
+      "labels": [
+        {
+          "label": "This unhandled promise-like value has type `Promise<number>`.",
+          "span": {
+            "offset": 100,
+            "length": 6,
+            "line": 4,
+            "column": 3
+          }
+        },
+        {
+          "span": {
+            "offset": 100,
+            "length": 6,
+            "line": 4,
+            "column": 3
+          }
+        }
+      ]
+    },
+    {
+      "message": "Promises must be awaited, add void operator to ignore.",
+      "code": "typescript(no-floating-promises)",
+      "severity": "error",
+      "url": "https://oxc.rs/docs/guide/usage/linter/rules/typescript/no-floating-promises.html",
+      "help": "The promise must end with a call to .catch, or end with a call to .then with a rejection handler, or be explicitly marked as ignored with the `void` operator.",
+      "filename": "src/a.ts",
+      "labels": [
+        {
+          "label": "This unhandled promise-like value has type `Promise<number>`.",
+          "span": {
+            "offset": 274,
+            "length": 6,
+            "line": 11,
+            "column": 9
+          }
+        },
+        {
+          "span": {
+            "offset": 274,
+            "length": 6,
+            "line": 11,
+            "column": 9
+          }
+        }
+      ]
+    },
+    {
+      "message": "Switch is not exhaustive. Cases not matched: \"c\"",
+      "code": "typescript(switch-exhaustiveness-check)",
+      "severity": "error",
+      "url": "https://oxc.rs/docs/guide/usage/linter/rules/typescript/switch-exhaustiveness-check.html",
+      "filename": "src/a.ts",
+      "labels": [
+        {
+          "span": {
+            "offset": 427,
+            "length": 1,
+            "line": 16,
+            "column": 11
+          }
+        }
+      ]
+    }
+  ],
+  "number_of_files": 1,
+  "number_of_rules": 4,
+  "threads_count": 3
+}

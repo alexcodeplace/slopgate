@@ -78,20 +78,6 @@ fn mode_str(mode: Mode) -> &'static str {
         Mode::Full => "full",
     }
 }
-fn enumerate_ctx(config: &ResolvedConfig) -> EnumerateCtx {
-    EnumerateCtx {
-        repo_root: Path::new(&config.repo_root).to_path_buf(),
-        roots: config
-            .roots
-            .iter()
-            .map(Path::new)
-            .map(Path::to_path_buf)
-            .collect(),
-        roots_rel: config.roots_rel.clone(),
-        exts: config.exts.clone(),
-        skip_dirs: config.skip_dirs.clone(),
-    }
-}
 fn gate_allow(config: &ResolvedConfig, mode: Mode) -> &HashSet<String> {
     match mode {
         Mode::File => &config.gate.file,
@@ -189,25 +175,25 @@ fn required(cfg: &Value) -> bool {
 
 #[derive(Clone, Copy)]
 enum Work<'a> {
-    Builtin(&'a Checker, &'a Value),
+    Builtin(&'a Checker, &'a Value, CheckerScope),
     External(&'a str, &'a ExternalAdapterConfig),
 }
 impl Work<'_> {
     fn id(&self) -> &str {
         match self {
-            Self::Builtin(c, _) => c.id,
+            Self::Builtin(c, _, _) => c.id,
             Self::External(id, _) => id,
         }
     }
     fn scope(&self) -> CheckerScope {
         match self {
-            Self::Builtin(c, _) => c.scope,
+            Self::Builtin(_, _, scope) => *scope,
             Self::External(_, c) => c.scope,
         }
     }
     fn required(&self) -> bool {
         match self {
-            Self::Builtin(_, c) => required(c),
+            Self::Builtin(_, c, _) => required(c),
             Self::External(_, c) => c.required,
         }
     }
@@ -252,7 +238,7 @@ pub fn collect_violations(
     let started = Instant::now();
     emit_stage_progress("discovery", "start", None);
     let files = match list_source_files(
-        &enumerate_ctx(config),
+        &EnumerateCtx::from(config),
         match (mode, &proposed) {
             (Mode::File, _) => EnumerateMode::File(file_target.unwrap_or("")),
             (_, Some(commit)) => EnumerateMode::Staged(commit),
@@ -373,8 +359,11 @@ pub fn collect_violations(
                 });
                 continue;
             }
-            if tier == Tier::Commit {
-                work.push(Work::Builtin(checker, cfg));
+            let whole_repository = mode == Mode::Full && tier == Tier::Commit;
+            if checker.selected && !whole_repository {
+                work.push(Work::Builtin(checker, cfg, CheckerScope::Files));
+            } else if tier == Tier::Commit {
+                work.push(Work::Builtin(checker, cfg, checker.scope));
             } else {
                 result.coverage.push(Coverage {
                     id: checker.id.into(),
@@ -403,7 +392,11 @@ pub fn collect_violations(
             });
         }
     }
-    let reads_project = work.iter().any(|item| item.scope() != CheckerScope::Files);
+    // In the commit tier a checker of selected files also reads what these files import.
+    let reads_project = work.iter().any(|item| {
+        item.scope() != CheckerScope::Files
+            || matches!(item, Work::Builtin(checker, ..) if checker.selected && tier == Tier::Commit)
+    });
     if let (Some(commit), true) = (&proposed, reads_project) {
         match commit.count_paths_outside(Path::new(&config.repo_root)) {
             Ok(0) => {}
@@ -419,6 +412,18 @@ pub fn collect_violations(
     let mut worker_config = config.clone();
     worker_config.checker_concurrency =
         (config.checker_concurrency as usize / workers).max(1) as u32;
+    let run_opts = |scope| match scope {
+        CheckerScope::Files => CheckerRunOpts {
+            files: Some(&files),
+            mode: mode_str(mode),
+            fast: tier == Tier::Fast,
+        },
+        _ => CheckerRunOpts {
+            files: None,
+            mode: "full",
+            fast: tier == Tier::Fast,
+        },
+    };
     let outputs = map_limit(&work, workers, |item| {
         let started = Instant::now();
         if item.scope() == CheckerScope::Files && files.is_empty() {
@@ -430,7 +435,7 @@ pub fn collect_violations(
         }
         emit_stage_progress(item.id(), "start", None);
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
-            Work::Builtin(checker, cfg) => {
+            Work::Builtin(checker, cfg, _) => {
                 let availability = (checker.detect)(&worker_config, cfg);
                 if !availability.available {
                     return CheckerRunResult {
@@ -440,18 +445,7 @@ pub fn collect_violations(
                         ..Default::default()
                     };
                 }
-                let opts = if checker.scope == CheckerScope::Files {
-                    CheckerRunOpts {
-                        files: Some(&files),
-                        mode: mode_str(mode),
-                    }
-                } else {
-                    CheckerRunOpts {
-                        files: None,
-                        mode: "full",
-                    }
-                };
-                (checker.run)(&worker_config, cfg, opts)
+                (checker.run)(&worker_config, cfg, run_opts(item.scope()))
             }
             Work::External(id, cfg) => run_adapter(
                 id,
@@ -513,9 +507,18 @@ pub fn collect_violations(
         for finding in &mut output.violations {
             // Engine provenance belongs to the coordinator, not arbitrary output.
             finding.engine = match item {
-                Work::Builtin(_, _) => format!("checker:{}", item.id()),
+                Work::Builtin(..) => format!("checker:{}", item.id()),
                 Work::External(_, _) => format!("adapter:{}", item.id()),
             };
+        }
+        if let (Work::Builtin(checker, ..), "complete") = (item, status) {
+            if let Some(keep) = checker.keep_shared {
+                let (shared, others) = std::mem::take(&mut result.violations)
+                    .into_iter()
+                    .partition(|v| matches!(v.engine.as_str(), "regex" | "ast"));
+                result.violations = keep(&output.violations, shared);
+                result.violations.extend::<Vec<_>>(others);
+            }
         }
         result.violations.extend(output.violations);
     }

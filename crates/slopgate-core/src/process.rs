@@ -11,6 +11,8 @@ use process_wrap::std::CommandWrap;
 use process_wrap::std::JobObject;
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -22,6 +24,13 @@ pub const DEFAULT_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
+
+/// How many bytes of file names one process takes. Every further process loads its rules
+/// again. Windows allows a command line of 32 KB, other systems at least 1 MB.
+pub const MAX_FILE_ARGUMENT_BYTES: usize = if cfg!(windows) { 16_000 } else { 256 * 1024 };
+
+/// Variables to set, or to remove where there is no value.
+type Environment = BTreeMap<OsString, Option<OsString>>;
 
 /// Output is text, except from [`run_tool_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +67,34 @@ pub fn run_tool_with_input(
     max_output_bytes: usize,
 ) -> ToolOut {
     let output = run_tool_bytes(bin, args, cwd, timeout_ms, input, max_output_bytes);
+    decoded(bin, output)
+}
+
+/// Like [`run_tool`], with these variables added to the environment of the process.
+pub fn run_tool_with_variables(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout_ms: Option<u64>,
+    variables: &[(&str, &str)],
+) -> ToolOut {
+    let environment: Environment = variables
+        .iter()
+        .map(|(name, value)| (OsString::from(*name), Some(OsString::from(*value))))
+        .collect();
+    let output = run_bounded(
+        bin,
+        args,
+        cwd,
+        timeout_ms,
+        None,
+        DEFAULT_OUTPUT_LIMIT,
+        &environment,
+    );
+    decoded(bin, output)
+}
+
+fn decoded(bin: &Path, output: ToolOut<Vec<u8>>) -> ToolOut {
     match text(output.stdout) {
         Ok(stdout) => ToolOut {
             ok: output.ok,
@@ -78,6 +115,27 @@ pub fn run_tool_bytes(
     timeout_ms: Option<u64>,
     input: Option<&[u8]>,
     max_output_bytes: usize,
+) -> ToolOut<Vec<u8>> {
+    let environment = Environment::new();
+    run_bounded(
+        bin,
+        args,
+        cwd,
+        timeout_ms,
+        input,
+        max_output_bytes,
+        &environment,
+    )
+}
+
+fn run_bounded(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout_ms: Option<u64>,
+    input: Option<&[u8]>,
+    max_output_bytes: usize,
+    environment: &Environment,
 ) -> ToolOut<Vec<u8>> {
     #[cfg(windows)]
     if bin
@@ -109,7 +167,7 @@ pub fn run_tool_bytes(
         Duration::from_millis(timeout_ms),
         input,
         max_output_bytes,
-        &Default::default(),
+        environment,
     ) {
         Ok(result) => result,
         Err(error) => failed(format!("process {}: {error}", bin.display())),
@@ -194,7 +252,7 @@ fn execute(
     timeout: Duration,
     input: Option<&[u8]>,
     cap: usize,
-    environment: &std::collections::BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>>,
+    environment: &Environment,
 ) -> std::io::Result<ToolOut<Vec<u8>>> {
     #[cfg(not(any(
         target_os = "linux",
@@ -525,6 +583,17 @@ mod tests {
         assert_eq!(result.status, Some(7));
         assert_eq!(result.stdout, "out");
         assert_eq!(result.stderr, "err");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_gets_the_variables_named_for_it_and_no_other_process_does() {
+        let script = ["-c", "printf %s \"$SLOPGATE_TEST_VARIABLE\""];
+        let run = |variables: &[(&str, &str)]| {
+            run_tool_with_variables(Path::new("sh"), &script, None, Some(1000), variables).stdout
+        };
+        assert_eq!(run(&[("SLOPGATE_TEST_VARIABLE", "2")]), "2");
+        assert_eq!(run(&[]), "");
     }
 
     #[cfg(unix)]

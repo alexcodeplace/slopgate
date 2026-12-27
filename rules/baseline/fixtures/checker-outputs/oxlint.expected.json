@@ -1,0 +1,7 @@
+[
+  {"rule":"no-explicit-any","severity":"high","file":"src/a.ts","line":5},
+  {"rule":"no-console","severity":"medium","file":"src/a.ts","line":7},
+  {"rule":"no-floating-promises","severity":"high","file":"src/a.ts","line":4},
+  {"rule":"no-floating-promises","severity":"high","file":"src/a.ts","line":11},
+  {"rule":"switch-exhaustiveness-check","severity":"high","file":"src/a.ts","line":16}
+]

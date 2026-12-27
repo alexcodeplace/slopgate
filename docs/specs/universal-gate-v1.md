@@ -14,7 +14,7 @@ SG-ARCH-001: Separate `slopgate-core` (neutral coordination, contracts, configur
 
 SG-ARCH-002: Shared scanners use the same explicitly enumerated files in file, staged, and full modes. Structural scanning delegates parsing to ast-grep. An adapter MAY supply a view of a file kind ast-grep cannot parse: the code of the file alone, with every line in its place. Findings then refer to the file itself. Configuration MUST NOT present unsupported parser coverage as checked. Extension policy comes from project configuration, not hook/coordinator whitelists. Test files are not globally excluded; rule-owned inclusion/exclusion and explicit project exclusions determine coverage.
 
-SG-ARCH-003: Built-in checkers retain existing identifiers and findings except documented, tested corrections. Adapter capabilities declare ID and execution scope. Semantic/uncertain cross-file work defaults to full configured project scope; do not add changed-file-only type checking. Retain TypeScript incremental/multi-project support; reference/build mode belongs in its adapter. JSON regex and ast-grep YAML remain project-owned data. Protocol adapters provide extensibility without rebuilding core.
+SG-ARCH-003: Built-in checkers retain existing identifiers and findings except documented, tested corrections. Adapter capabilities declare ID, execution scope and whether the selected files alone are enough when one file or a commit is checked. After a complete run a checker MAY withdraw a finding of the shared engines that it reports itself on the same line; its silence withdraws nothing, and after an incomplete run all findings stay. Semantic/uncertain cross-file work defaults to full configured project scope; do not add changed-file-only type checking. A lint checker that needs types MAY read a commit's files alone if it loads their whole project for the types and the repository scan reads its full scope (ADR 0014). Retain TypeScript incremental/multi-project support; reference/build mode belongs in its adapter. JSON regex and ast-grep YAML remain project-owned data. Protocol adapters provide extensibility without rebuilding core.
 
 ## Adapter protocol
 
@@ -38,7 +38,7 @@ SG-TEST-001: Positive/negative fixtures assert exact expected IDs and locations/
 
 ## Performance
 
-SG-PERF-001: Bound concurrency globally; nested scheduling cannot multiply the limit. Batch work per adapter/project. Output is deterministic regardless of completion order. No daemon is required. Preserve prebuilt binaries. Native fast scans never invoke heavy checkers.
+SG-PERF-001: Bound concurrency globally; nested scheduling cannot multiply the limit. Batch work per adapter/project. Output is deterministic regardless of completion order. No daemon is required. Preserve prebuilt binaries. Native fast scans never invoke heavy checkers. A checker runs in the fast tier only when its measured cost fits an edit, and never loads a project there.
 
 SG-PERF-002: Reuse results only with complete input identity. Retain tool-owned incremental state. New Slopgate result caches must include source/config/rule content, adapter/protocol/tool versions and executable identity, scope, dependencies and relevant environment. Corrupt/untrusted cache entries are misses; incomplete results are never cached. Disable external caching for incomplete dependency declarations and fall back to full-project checks. V1 needs neither remote cache nor daemon; do not add unsafe semantic caching for apparent speed.
 

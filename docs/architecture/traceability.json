@@ -30,7 +30,10 @@
       ],
       "tests": [
         "tests/acceptance/test_universal.py#test_real_typescript_compiler_checks_entire_configured_project",
-        "tests/acceptance/test_universal.py#test_real_rust_cargo_adapter_distinguishes_compiler_error_from_infrastructure"
+        "tests/acceptance/test_universal.py#test_real_rust_cargo_adapter_distinguishes_compiler_error_from_infrastructure",
+        "tests/acceptance/test_universal.py#test_oxlint_asked_for_but_not_installed_is_incomplete",
+        "tests/acceptance/test_universal.py#test_an_oxlint_that_hides_what_it_found_is_incomplete",
+        "crates/slopgate-adapters/src/checkers/oxlint.rs#a_structural_finding_gives_way_only_to_the_same_finding"
       ]
     },
     "SG-PROTO-001": {
@@ -127,7 +130,8 @@
       ],
       "tests": [
         "tests/acceptance/test_universal.py#test_parallelism_is_bounded_and_reporting_deterministic",
-        "tests/acceptance/test_universal.py#test_fast_tier_never_runs_commit_adapter"
+        "tests/acceptance/test_universal.py#test_fast_tier_never_runs_commit_adapter",
+        "tests/acceptance/test_universal.py#test_oxlint_reads_an_edit_then_the_commit_with_types_then_the_project"
       ]
     },
     "SG-PERF-002": {

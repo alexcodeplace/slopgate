@@ -7,6 +7,7 @@ use crate::checkers::jscpd::parse_jscpd_report;
 use crate::checkers::jscpd::JscpdClone;
 use crate::checkers::knip::parse_knip_output;
 use crate::checkers::knip::KnipFinding;
+use crate::checkers::oxlint::parse_oxlint_output;
 use crate::checkers::shellcheck::{parse_shellcheck_output, ShellcheckFinding};
 use crate::checkers::tsc::{parse_tsc_output, TscError};
 use crate::checkers::type_coverage::{parse_type_coverage_output, TypeCoverageEntry};
@@ -182,6 +183,24 @@ fn parse_knip_fixture(text: &str) -> Result<String, String> {
     Ok(stringify_knip_output(&parse_knip_output(&j)))
 }
 
+fn parse_oxlint_fixture(text: &str) -> Result<String, String> {
+    let report: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let (findings, errors) = parse_oxlint_output(&report);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let findings: Vec<Value> = findings
+        .into_iter()
+        .map(|finding| {
+            json!({
+                "rule": finding.rule, "severity": finding.severity,
+                "file": finding.file, "line": finding.line
+            })
+        })
+        .collect();
+    serde_json::to_string(&findings).map_err(|e| e.to_string())
+}
+
 fn parse_jscpd_fixture(text: &str) -> Result<String, String> {
     let clones = parse_jscpd_report(text)?;
     Ok(stringify_jscpd_output(&clones))
@@ -219,6 +238,12 @@ const PARSER_FIXTURES: &[ParserFixture<'_>] = &[
         input: "tsc.txt",
         expected: "tsc.expected.json",
         parse: parse_tsc_fixture,
+    },
+    ParserFixture {
+        id: "oxlint",
+        input: "oxlint.json",
+        expected: "oxlint.expected.json",
+        parse: parse_oxlint_fixture,
     },
     ParserFixture {
         id: "knip",

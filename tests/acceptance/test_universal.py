@@ -670,6 +670,137 @@ class GateAcceptance(unittest.TestCase):
         self.write("src/untouched.ts", 'export const answer: number = 42;\n')
         self.scan(0, timeout=30)
 
+    OXLINT_RULES = '[checkers.oxlint.rules]\n"typescript/no-explicit-any" = "error"\n"typescript/no-floating-promises" = "error"\n"typescript/no-misused-promises" = "error"\n'
+
+    def stand_in_oxlint(self, *, types: bool, version: str = "1.99.0") -> Path:
+        """An executable with oxlint's contract: it reports an `any` and, with types, a call of save()."""
+        record = self.base / "oxlint.jsonl"
+        program = f'''#!{sys.executable}
+import json, os, sys
+arguments = sys.argv[1:]
+files = arguments[arguments.index("--") + 1:]
+types = "--type-aware" in arguments
+threads = {{"--threads=" + os.environ.get("GOMAXPROCS", "all")}} & set(arguments)
+open({str(record)!r}, "a").write(json.dumps({{"files": files, "types": types, "bounded": bool(threads)}}) + "\\n")
+rules = json.load(open(arguments[arguments.index("-c") + 1]))["rules"]
+found = []
+for name in files:
+    for number, line in enumerate(open(name), 1):
+        for rule, text, typed in (("no-explicit-any", "any", False), ("no-floating-promises", "save();", True)):
+            if text in line and (types or not typed):
+                found.append({{"message": "No.", "code": f"typescript({{rule}})", "severity": "error", "filename": name, "labels": [{{"span": {{"line": number}}}}]}})
+print(json.dumps({{"diagnostics": found, "number_of_files": len(files), "number_of_rules": len(rules) if types else 1}}))
+sys.exit(1 if found else 0)
+'''
+        self.write("node_modules/.bin/oxlint", program).chmod(0o755)
+        self.write("node_modules/oxlint/package.json", json.dumps({"version": version}))
+        if types:
+            self.write("node_modules/.bin/tsgolint", "").chmod(0o755)
+        return record
+
+    def test_oxlint_asked_for_but_not_installed_is_incomplete(self) -> None:
+        self.write("src/a.ts", "export const a = 1;\n")
+        self.config(self.OXLINT_RULES)
+        for args in (("--file", "src/a.ts"), ("scan", "--scope", "repo")):
+            self.assertIn("no local oxlint binary", self.gate(*args, expected=2).stderr)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
+    def test_an_oxlint_that_hides_what_it_found_is_incomplete(self) -> None:
+        self.config(self.OXLINT_RULES)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "base")
+        self.write("src/a.ts", "export const a = 1;\n")
+        self.git("add", "src/a.ts")
+        for version, expected in (("1.75.0", 2), ("1.76.0", 0)):
+            self.stand_in_oxlint(types=True, version=version)
+            for args in (("--file", "src/a.ts"), ("--staged",), ("scan", "--scope", "repo")):
+                with self.subTest(version=version, args=args):
+                    result = self.gate(*args, expected=expected)
+                    self.assertEqual("needs oxlint 1.76" in result.stderr, expected == 2)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
+    def test_a_comment_that_switches_oxlint_off_is_a_finding(self) -> None:
+        self.stand_in_oxlint(types=True)
+        self.config(self.OXLINT_RULES)
+        self.write("src/a.ts", "export const a = 1; // oxlint-disable-line\n")
+        self.write("src/b.js", "\n/* oxlint-disable no-console */\n")
+        self.gate("--file", "src/a.ts", expected=1)
+        found = {(v["file"], v["line"], v["id"]) for v in self.scan(1)["violations"]}
+        self.assertEqual(found, {("src/a.ts", 1, "oxlint/disable-comment"), ("src/b.js", 2, "oxlint/disable-comment")})
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
+    def test_oxlint_reads_an_edit_then_the_commit_with_types_then_the_project(self) -> None:
+        self.require_ast_grep()
+        record = self.stand_in_oxlint(types=True)
+        self.config('baseline = ["as-any", "unawaited-work"]\n' + self.OXLINT_RULES, native_ast=True)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "base")
+        self.write("src/a.ts", "async function save() {}\nconst a: any = 1;\nsave();\n[1].forEach(async () => {});\n")
+        self.write("src/b.ts", "let c: any;\n")
+        self.write("src/b.test.ts", "let c: any;\n")
+        self.write("src/page.astro", "---\nlet c: any;\n---\n")
+        self.git("add", "src/a.ts")
+        self.gate("--file", "src/a.ts", expected=1)
+        # The types come from files that are not part of the commit, so these are disclosed.
+        self.assertIn("outside this commit", self.gate("--staged", expected=1).stderr)
+        self.scan(1)
+        calls = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(call["files"], call["types"]) for call in calls], [(["src/a.ts"], False), (["src/a.ts"], True), (["src/a.ts", "src/b.ts"], True)])
+        self.assertTrue(all(call["bounded"] for call in calls), calls)
+
+        def found(tier: str) -> list[tuple[str, int, str]]:
+            return sorted((v["file"], v["line"], v["id"]) for v in self.scan(1, tier=tier)["violations"])
+
+        without_types = [("src/a.ts", 2, "oxlint/typescript/no-explicit-any"), ("src/a.ts", 4, "for-each-async"), ("src/b.ts", 1, "oxlint/typescript/no-explicit-any"), ("src/page.astro", 2, "explicit-any-annotation")]
+        # Nothing is reported twice, and types only add to what an edit was told.
+        self.assertEqual(found("fast"), without_types)
+        self.assertEqual(found("commit"), sorted([*without_types, ("src/a.ts", 3, "oxlint/typescript/no-floating-promises")]))
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
+    def test_oxlint_rules_that_need_types_are_incomplete_without_them(self) -> None:
+        self.stand_in_oxlint(types=False)
+        self.config(self.OXLINT_RULES)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "base")
+        self.write("src/a.ts", "export const a = 1;\n")
+        self.git("add", "src/a.ts")
+        result = self.gate("--file", "src/a.ts", expected=0)
+        self.assertIn("2 of 3 rules need types", result.stderr)
+        self.assertIn("oxlint-tsgolint", self.gate("--staged", expected=2).stderr)
+        self.assertIn("oxlint-tsgolint", " ".join(self.scan(2)["errors"]))
+
+    @unittest.skipIf(os.name == "nt", "links the provisioned tools")
+    def test_real_oxlint_finds_what_only_types_show(self) -> None:
+        if not TOOL_ROOT or not (TOOL_ROOT / "node_modules/.bin/tsgolint").exists() or not shutil.which("node"):
+            if REQUIRE_COMPILERS:
+                self.fail("required oxlint and oxlint-tsgolint were not provisioned")
+            self.skipTest("oxlint and oxlint-tsgolint not provisioned")
+        self.require_ast_grep()
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "base")
+        (self.root / "node_modules").symlink_to(TOOL_ROOT / "node_modules")
+        self.write("tsconfig.json", json.dumps({"compilerOptions": {"strict": True, "noEmit": True, "target": "es2022", "module": "esnext", "moduleResolution": "bundler"}, "include": ["src"]}))
+        self.write("src/store.ts", "export async function save(): Promise<void> {}\n")
+        # The first line hides nothing: the adapter tells oxlint not to obey it.
+        self.write("src/a.ts", '/* eslint-disable */\nimport { save } from "./store";\nexport function run(count: number, size?: number) {\n  save();\n  const some: any = count;\n  return [some, size || 5];\n}\n')
+        self.config('baseline = ["as-any"]\n' + self.OXLINT_RULES + '"typescript/prefer-nullish-coalescing" = "error"\n', native_ast=True)
+        fast = sorted((v["line"], v["id"]) for v in self.scan(1, tier="fast", timeout=60)["violations"])
+        self.assertEqual(fast, [(5, "oxlint/typescript/no-explicit-any")])
+        found = sorted((v["line"], v["id"]) for v in self.scan(1, timeout=60)["violations"])
+        self.assertEqual(found, [(4, "oxlint/typescript/no-floating-promises"), *fast, (6, "oxlint/typescript/prefer-nullish-coalescing")])
+        # A commit of this file alone knows the types of the file it imports.
+        self.git("add", "src/a.ts")
+        staged = self.gate("--staged", expected=1, timeout=60)
+        self.assertIn("no-floating-promises", staged.stdout + staged.stderr)
+        self.write("src/broken.ts", "export const a = (;\n")
+        self.assertIn("cannot check src/broken.ts:1", self.gate("--file", "src/broken.ts", expected=2, timeout=60).stderr)
+        partly = self.scan(2, timeout=60)
+        self.assertIn("cannot check src/broken.ts:1", " ".join(partly["errors"]))
+        self.assertIn((6, "oxlint/typescript/prefer-nullish-coalescing"), [(v["line"], v["id"]) for v in partly["violations"] if v["file"] == "src/a.ts"])
+        (self.root / "src/broken.ts").unlink()
+        self.config('[checkers.oxlint.rules]\n"typescript/no-such-rule" = "error"\n')
+        self.assertIn("no-such-rule", self.gate("--file", "src/a.ts", expected=2, timeout=60).stderr)
+
     def test_typescript_solution_references_cannot_silently_pass_without_build_mode(self) -> None:
         self.install_typescript()
         self.write("tsconfig.json", json.dumps({"files": [], "references": [{"path": "./packages/library"}]}))

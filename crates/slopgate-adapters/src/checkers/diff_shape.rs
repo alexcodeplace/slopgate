@@ -196,6 +196,7 @@ mod tests {
             CheckerRunOpts {
                 files: Some(&files),
                 mode: "staged",
+                fast: false,
             },
         );
         assert_eq!(res.violations.len(), 1);

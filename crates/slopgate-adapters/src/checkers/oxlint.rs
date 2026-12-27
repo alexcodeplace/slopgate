@@ -1,0 +1,571 @@
+//! oxlint adapter. The rules come from the configuration of the project, not from oxlint's
+//! own files, so that a check cannot be weakened beside the reviewed configuration.
+//!
+//! An edit is read without types, because loading a project costs more than an edit may take.
+//! A commit reads its files with types, and a scan of the repository every source file below
+//! the roots, because a changed type breaks files that did not change (ADR 0014).
+
+use crate::checkers::index::{CheckerRunOpts, CheckerRunResult, DetectResult};
+use crate::checkers::shared::{local_bin, run_tool_with_variables, source_line, truncate_chars};
+use serde_json::{json, Map, Value};
+use slopgate_core::config::ResolvedConfig;
+use slopgate_core::enumerate::{is_test_file, list_source_files, EnumerateCtx, EnumerateMode};
+use slopgate_core::process::MAX_FILE_ARGUMENT_BYTES;
+use slopgate_core::report::Violation;
+use slopgate_core::temp::with_temp_dir;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+/// Files that belong to JavaScript and TypeScript alone. oxlint also reads the scripts of
+/// component files, but not the expressions in their markup.
+const EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+
+/// The name under which a comment that switches oxlint off is reported.
+const DISABLE_COMMENT: &str = "disable-comment";
+
+/// Older versions drop what their rules with types found when ignore files are off, and still
+/// count these rules as run.
+const OLDEST_VERSION: (u64, u64) = (1, 76);
+
+/// Shipped structural rules that say the same as a rule of oxlint. Only a finding on the same
+/// line is a duplicate. No structural rule guesses what needs types, so the silence of oxlint
+/// withdraws nothing, and an edit reports nothing that the commit takes back.
+const SAME: &[(&str, &[&str])] = &[
+    (
+        "no-explicit-any",
+        &[
+            "as-any-cast",
+            "array-any-generic",
+            "promise-any-generic",
+            "record-string-any-generic",
+            "explicit-any-annotation",
+        ],
+    ),
+    ("ban-ts-comment", &["ts-suppress-added"]),
+    ("no-non-null-assertion", &["non-null-assertion"]),
+    ("no-unsafe-type-assertion", &["as-any-cast"]),
+    ("no-misused-promises", &["for-each-async"]),
+    ("no-console", &["console-call"]),
+    ("no-eval", &["eval-dynamic-code"]),
+    ("no-new-func", &["eval-dynamic-code"]),
+    ("no-implied-eval", &["eval-dynamic-code"]),
+    (
+        "no-empty",
+        &["empty-catch-block-ts", "empty-catch-block-tsx"],
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OxlintFinding {
+    /// The name without its plugin. Reports and configurations spell the plugin differently.
+    pub rule: String,
+    pub severity: String,
+    pub file: String,
+    pub line: u32,
+    pub message: String,
+}
+
+/// Reads one report: what the rules found, and what kept oxlint from checking everything.
+/// A message without a rule, such as a syntax error, is of the second kind.
+pub fn parse_oxlint_output(report: &Value) -> (Vec<OxlintFinding>, Vec<String>) {
+    let Some(diagnostics) = report.get("diagnostics").and_then(Value::as_array) else {
+        return (vec![], vec!["the report has no diagnostics".into()]);
+    };
+    let mut findings = Vec::new();
+    let mut errors = Vec::new();
+    for diagnostic in diagnostics {
+        match parse_diagnostic(diagnostic) {
+            Ok(finding) => findings.push(finding),
+            Err(error) => errors.push(error),
+        }
+    }
+    (findings, errors)
+}
+
+fn parse_diagnostic(diagnostic: &Value) -> Result<OxlintFinding, String> {
+    let text = |key: &str| diagnostic.get(key).and_then(Value::as_str);
+    let message = text("message").ok_or("a diagnostic has no message")?;
+    let file = text("filename")
+        .filter(|file| !file.is_empty())
+        .ok_or_else(|| format!("a diagnostic names no file: {message}"))?
+        .replace('\\', "/");
+    let line = diagnostic
+        .pointer("/labels/0/span/line")
+        .and_then(Value::as_u64)
+        .and_then(|line| u32::try_from(line).ok())
+        .filter(|line| *line > 0)
+        .ok_or_else(|| format!("a diagnostic names no line in {file}: {message}"))?;
+    let rule = text("code")
+        .and_then(|code| code.split_once('(')?.1.strip_suffix(')'))
+        .ok_or_else(|| format!("cannot check {file}:{line}: {message}"))?;
+    let severity = match text("severity") {
+        Some("error") => "high",
+        Some("warning" | "advice") => "medium",
+        other => return Err(format!("unknown severity {other:?} in {file}:{line}")),
+    };
+    let message = match text("help") {
+        Some(help) => format!("{message} {help}"),
+        None => message.to_string(),
+    };
+    Ok(OxlintFinding {
+        rule: rule.to_string(),
+        severity: severity.to_string(),
+        file,
+        line,
+        message,
+    })
+}
+
+fn bare_name(rule: &str) -> &str {
+    rule.rsplit('/').next().unwrap_or(rule)
+}
+
+fn is_on(setting: &Value) -> bool {
+    let level = setting.get(0).unwrap_or(setting);
+    level != "off" && level != "allow" && level != 0
+}
+
+/// The configured rules that are on, by their name without the plugin.
+fn enabled_rules(cfg: &Value) -> Result<HashMap<&str, &str>, String> {
+    let rules = cfg
+        .get("rules")
+        .and_then(Value::as_object)
+        .ok_or("oxlint needs its rules in [checkers.oxlint.rules]")?;
+    let mut enabled = HashMap::new();
+    for (rule, _) in rules.iter().filter(|(_, setting)| is_on(setting)) {
+        if let Some(other) = enabled.insert(bare_name(rule), rule.as_str()) {
+            return Err(format!("the rules {other:?} and {rule:?} have one name"));
+        }
+    }
+    if enabled.is_empty() {
+        return Err("[checkers.oxlint.rules] switches no rule on".into());
+    }
+    Ok(enabled)
+}
+
+fn tool_configuration(cfg: &Value) -> Value {
+    let rules = cfg.get("rules").cloned().unwrap_or(Value::Null);
+    let plugins: BTreeSet<&str> = rules
+        .as_object()
+        .into_iter()
+        .flat_map(Map::keys)
+        .filter_map(|rule| rule.rsplit_once('/'))
+        .map(|(plugin, _)| plugin)
+        .filter(|plugin| *plugin != "eslint")
+        .collect();
+    json!({
+        "plugins": plugins,
+        "categories": { "correctness": "off" },
+        "options": { "respectEslintDisableDirectives": false },
+        "rules": rules,
+    })
+}
+
+/// The version of the installed package. Asking oxlint itself would start Node once more.
+fn installed_version(repo: &Path) -> Option<(u64, u64)> {
+    let package = fs::read_to_string(repo.join("node_modules/oxlint/package.json")).ok()?;
+    let package: Value = serde_json::from_str(&package).ok()?;
+    let mut parts = package.get("version")?.as_str()?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The lines whose comment switches oxlint off. An option keeps it from obeying
+/// `eslint-disable`. For `oxlint-disable` there is none, so the comment is a finding.
+fn disabled_at(source: &str) -> Vec<u32> {
+    source
+        .match_indices("oxlint-disable")
+        .map(|(at, _)| &source[..at])
+        .filter(|before| {
+            let before = before.trim_end();
+            before.ends_with("//") || before.ends_with("/*")
+        })
+        .map(|before| before.matches('\n').count() as u32 + 1)
+        .collect()
+}
+
+pub fn detect(config: &ResolvedConfig, cfg: &Value) -> DetectResult {
+    let repo = Path::new(&config.repo_root);
+    let reason = if local_bin(repo, "oxlint").is_none() {
+        Some("no local oxlint binary; add oxlint to the project".to_string())
+    } else if installed_version(repo) < Some(OLDEST_VERSION) {
+        Some("needs oxlint 1.76 or newer; older versions can be silent about what they found with types".to_string())
+    } else {
+        enabled_rules(cfg).err()
+    };
+    DetectResult {
+        available: reason.is_none(),
+        reason,
+    }
+}
+
+fn reads(file: &str) -> bool {
+    EXTENSIONS.iter().any(|extension| file.ends_with(extension)) && !is_test_file(file)
+}
+
+pub fn run(config: &ResolvedConfig, cfg: &Value, opts: CheckerRunOpts<'_>) -> CheckerRunResult {
+    check(config, cfg, opts).unwrap_or_else(|error| CheckerRunResult {
+        errors: vec![error],
+        ..Default::default()
+    })
+}
+
+fn check(
+    config: &ResolvedConfig,
+    cfg: &Value,
+    opts: CheckerRunOpts<'_>,
+) -> Result<CheckerRunResult, String> {
+    let repo = Path::new(&config.repo_root);
+    let binary = local_bin(repo, "oxlint")
+        .ok_or("configured checker executable disappeared before execution")?;
+    let enabled = enabled_rules(cfg)?;
+    let with_types = !opts.fast && local_bin(repo, "tsgolint").is_some();
+    let mut files = match opts.files {
+        Some(files) => files.to_vec(),
+        None => list_source_files(&EnumerateCtx::from(config), EnumerateMode::Walk)?,
+    };
+    files.retain(|file| reads(file));
+    if files.is_empty() {
+        return Ok(CheckerRunResult {
+            warnings: vec!["no file for oxlint among the sources".into()],
+            ..Default::default()
+        });
+    }
+    let default_timeout = if opts.fast { 10 } else { 90 };
+    let timeout = cfg
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(default_timeout)
+        .saturating_mul(1000);
+    let reports = with_temp_dir("slopgate-oxlint-", |directory| {
+        let path = directory.join("oxlintrc.json");
+        fs::write(&path, tool_configuration(cfg).to_string()).map_err(|e| e.to_string())?;
+        let path = path.to_str().ok_or("temporary path is not UTF-8")?;
+        batches(&files)
+            .into_iter()
+            .map(|batch| {
+                let limit = config.checker_concurrency.to_string();
+                let threads = format!("--threads={limit}");
+                let mut args = vec!["-c", path, "--format=json", &threads];
+                args.extend(["--no-ignore", "--disable-nested-config"]);
+                if with_types {
+                    args.push("--type-aware");
+                }
+                args.push("--");
+                args.extend(batch.iter().map(String::as_str));
+                // oxlint-tsgolint has no option for its threads, but it is a Go program.
+                let variables = [("GOMAXPROCS", limit.as_str())];
+                let output =
+                    run_tool_with_variables(&binary, &args, Some(repo), Some(timeout), &variables);
+                if !output.ok {
+                    return Err(output.error.unwrap_or_else(|| "did not start".into()));
+                }
+                // oxlint explains a wrong configuration or a missing tool in plain text.
+                let report: Value = serde_json::from_str(&output.stdout).map_err(|_| {
+                    let said = format!("{} {}", output.stdout.trim(), output.stderr.trim());
+                    format!("no report: {}", truncate_chars(said.trim(), 600))
+                })?;
+                let count = |key: &str| report.get(key).and_then(Value::as_u64);
+                if !matches!(output.status, Some(0 | 1)) {
+                    return Err(format!("unexpected exit {:?}", output.status));
+                }
+                if count("number_of_files") != Some(batch.len() as u64) {
+                    return Err(format!(
+                        "read {:?} of {} files",
+                        count("number_of_files"),
+                        batch.len()
+                    ));
+                }
+                let rules = count("number_of_rules").ok_or("the report counts no rules")?;
+                Ok((parse_oxlint_output(&report), rules as usize))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .map_err(|error| format!("temporary workspace: {error}"))??;
+
+    // What oxlint did find stays valid when it could not check everything.
+    let mut result = CheckerRunResult::default();
+    // A rule that needs types is left out without a word when there are none.
+    let ran = reports.iter().map(|(_, rules)| *rules).min().unwrap_or(0);
+    if ran < enabled.len() {
+        let missing = enabled.len() - ran;
+        if opts.fast {
+            result.warnings.push(format!(
+                "{missing} of {} rules need types and run in the commit tier",
+                enabled.len()
+            ));
+        } else {
+            result.errors.push(format!(
+                "{missing} of {} rules did not run; rules that need types need oxlint-tsgolint in the project",
+                enabled.len()
+            ));
+        }
+    }
+    let known: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut findings = Vec::new();
+    for ((found, errors), _) in reports {
+        findings.extend(found);
+        result.errors.extend(errors);
+    }
+    for finding in findings {
+        let place = format!("{}:{}", finding.file, finding.line);
+        let Some(rule) = enabled.get(finding.rule.as_str()) else {
+            let error = format!("cannot check {place}: {}", finding.message);
+            result.errors.push(error);
+            continue;
+        };
+        if !known.contains(finding.file.as_str()) {
+            let error = format!("reported {place}, which it was not given");
+            result.errors.push(error);
+            continue;
+        }
+        // Like a structural rule, a rule is reported once for a line.
+        if !seen.insert((place, finding.rule.clone())) {
+            continue;
+        }
+        result.violations.push(violation(repo, rule, finding));
+    }
+    for file in &files {
+        let source = match fs::read_to_string(repo.join(file)) {
+            Ok(source) => source,
+            Err(error) => {
+                result.errors.push(format!("cannot read {file}: {error}"));
+                continue;
+            }
+        };
+        for line in disabled_at(&source) {
+            let finding = OxlintFinding {
+                rule: DISABLE_COMMENT.into(),
+                severity: "high".into(),
+                file: file.clone(),
+                line,
+                message: "Remove the comment and fix what it hides.".into(),
+            };
+            result
+                .violations
+                .push(violation(repo, DISABLE_COMMENT, finding));
+        }
+    }
+    Ok(result)
+}
+
+fn violation(repo: &Path, rule: &str, finding: OxlintFinding) -> Violation {
+    let line = source_line(repo, &finding.file, finding.line);
+    Violation {
+        id: format!("oxlint/{rule}"),
+        severity: finding.severity,
+        category: "convention".into(),
+        text: truncate_chars(line.trim(), 90),
+        full_line: line,
+        file: finding.file,
+        line: finding.line,
+        resolution: finding.message,
+        engine: "checker:oxlint".into(),
+    }
+}
+
+fn batches(files: &[String]) -> Vec<&[String]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (index, file) in files.iter().enumerate() {
+        if index > start && bytes + file.len() + 1 > MAX_FILE_ARGUMENT_BYTES {
+            batches.push(&files[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += file.len() + 1;
+    }
+    batches.push(&files[start..]);
+    batches
+}
+
+/// Leaves out the structural findings that oxlint reports as well.
+pub fn keep_shared(own: &[Violation], mut shared: Vec<Violation>) -> Vec<Violation> {
+    let reported: HashSet<(&str, u32, &str)> = own
+        .iter()
+        .map(|finding| (&*finding.file, finding.line, bare_name(&finding.id)))
+        .collect();
+    shared.retain(|finding| {
+        !SAME
+            .iter()
+            .filter(|(_, ids)| ids.contains(&finding.id.as_str()))
+            .any(|(rule, _)| reported.contains(&(finding.file.as_str(), finding.line, *rule)))
+    });
+    shared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_names_what_was_found_and_what_was_not_checked() {
+        let diagnostic = |change: &str, value: Value| {
+            let mut diagnostic = json!({
+                "message": "No.", "code": "typescript(no-explicit-any)", "severity": "error",
+                "filename": "src\\a.x", "labels": [{ "span": { "line": 3 } }]
+            });
+            diagnostic[change] = value;
+            parse_oxlint_output(&json!({ "diagnostics": [diagnostic] }))
+        };
+        let (found, errors) = diagnostic("help", json!("Do this."));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            found,
+            [OxlintFinding {
+                rule: "no-explicit-any".into(),
+                severity: "high".into(),
+                file: "src/a.x".into(),
+                line: 3,
+                message: "No. Do this.".into(),
+            }]
+        );
+        let (warning, _) = diagnostic("severity", json!("warning"));
+        assert_eq!(warning[0].severity, "medium");
+        for (key, value) in [
+            ("code", Value::Null),
+            ("filename", json!("")),
+            ("labels", json!([])),
+            ("severity", json!("fatal")),
+            ("message", Value::Null),
+        ] {
+            let (found, errors) = diagnostic(key, value);
+            assert_eq!((found.len(), errors.len()), (0, 1), "{key}");
+        }
+        assert_eq!(parse_oxlint_output(&json!({})).1.len(), 1);
+        let (found, errors) = parse_oxlint_output(&json!({ "diagnostics": [
+            { "message": "Unexpected token", "severity": "error", "filename": "a.x",
+              "labels": [{ "span": { "line": 1 } }] },
+            { "message": "No.", "code": "eslint(no-console)", "severity": "error",
+              "filename": "b.x", "labels": [{ "span": { "line": 2 } }] },
+        ]}));
+        assert_eq!((found.len(), found[0].line), (1, 2));
+        assert_eq!(errors, ["cannot check a.x:1: Unexpected token"]);
+    }
+
+    #[test]
+    fn the_configuration_of_the_project_is_the_whole_configuration() {
+        let cfg = json!({ "rules": {
+            "no-console": "error",
+            "eslint/no-eval": ["error", {}],
+            "typescript/no-explicit-any": "warn",
+            "import/no-cycle": "off",
+        }});
+        let enabled = enabled_rules(&cfg).unwrap();
+        assert_eq!(enabled.len(), 3);
+        assert_eq!(enabled["no-eval"], "eslint/no-eval");
+        let written = tool_configuration(&cfg);
+        assert_eq!(written["plugins"], json!(["import", "typescript"]));
+        assert_eq!(written["categories"], json!({ "correctness": "off" }));
+        assert_eq!(
+            written["options"],
+            json!({ "respectEslintDisableDirectives": false })
+        );
+        assert_eq!(written["rules"], cfg["rules"]);
+        for wrong in [
+            json!({}),
+            json!({ "rules": {} }),
+            json!({ "rules": { "a": "off", "b": 0, "c": ["off"] } }),
+            json!({ "rules": { "a/x": "error", "b/x": "error" } }),
+        ] {
+            assert!(enabled_rules(&wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn files_are_split_only_when_their_names_do_not_fit() {
+        let files: Vec<String> = (0..10).map(|n| format!("{n}.ts")).collect();
+        assert_eq!(batches(&files).len(), 1);
+        let long: Vec<String> = (0..5)
+            .map(|_| "x".repeat(MAX_FILE_ARGUMENT_BYTES / 2 - 1))
+            .collect();
+        let split = batches(&long);
+        assert_eq!(
+            split.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+            [2, 2, 1]
+        );
+    }
+
+    #[test]
+    fn a_version_that_hides_findings_or_cannot_be_read_is_too_old() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(installed_version(repo.path()) < Some(OLDEST_VERSION));
+        fs::create_dir_all(repo.path().join("node_modules/oxlint")).unwrap();
+        for (version, new_enough) in [
+            ("1.9.0", false),
+            ("1.75.0", false),
+            ("1.76.0", true),
+            ("1.99.0", true),
+            ("2.0.0-beta.1", true),
+            ("next", false),
+        ] {
+            let package = json!({ "version": version }).to_string();
+            fs::write(
+                repo.path().join("node_modules/oxlint/package.json"),
+                package,
+            )
+            .unwrap();
+            let found = installed_version(repo.path());
+            assert_eq!(found >= Some(OLDEST_VERSION), new_enough, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_comment_that_switches_oxlint_off_is_found_and_a_mention_is_not() {
+        for (source, lines) in [
+            ("a();\n// oxlint-disable-next-line no-console\n", vec![2]),
+            ("/* oxlint-disable */", vec![1]),
+            ("a(); /*\n   oxlint-disable no-console */\n", vec![2]),
+            (
+                "a(); // oxlint-disable-line\n//oxlint-disable\n",
+                vec![1, 2],
+            ),
+            ("// never write oxlint-disable here", vec![]),
+            ("const text = \"oxlint-disable\";", vec![]),
+            ("/* eslint-disable */", vec![]),
+        ] {
+            assert_eq!(disabled_at(source), lines, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_structural_finding_gives_way_only_to_the_same_finding() {
+        let finding = |id: &str, line: u32| Violation {
+            id: id.into(),
+            severity: "high".into(),
+            category: "convention".into(),
+            file: "a.ts".into(),
+            line,
+            full_line: String::new(),
+            text: String::new(),
+            resolution: String::new(),
+            engine: "ast".into(),
+        };
+        let own = [
+            finding("oxlint/typescript/no-explicit-any", 2),
+            finding("oxlint/typescript/no-misused-promises", 4),
+        ];
+        let shared = vec![
+            finding("as-any-cast", 2),
+            finding("as-any-cast", 3),
+            finding("console-call", 2),
+            finding("for-each-async", 4),
+            finding("for-each-async", 5),
+        ];
+        let kept: Vec<(String, u32)> = keep_shared(&own, shared)
+            .into_iter()
+            .map(|finding| (finding.id, finding.line))
+            .collect();
+        let place = |id: &str, line: u32| (id.to_string(), line);
+        assert_eq!(
+            kept,
+            [
+                place("as-any-cast", 3),
+                place("console-call", 2),
+                place("for-each-async", 5),
+            ]
+        );
+    }
+}

@@ -86,6 +86,14 @@ pub fn verify(
         .collect::<Result<_, _>>()?;
     // Respect configured extensions and per-rule globs, rather than proving a
     // rule only through the historical raw-target fixture bypass.
+    // The contract proves the project's rules. A checker has rules and tests of its own.
+    let checkers: Vec<Checker> = checkers
+        .iter()
+        .map(|checker| Checker {
+            selected: false,
+            ..*checker
+        })
+        .collect();
     let mut actual = BTreeMap::new();
     let mut errors = Vec::new();
     for (name, case) in &contract.cases {
@@ -111,7 +119,7 @@ pub fn verify(
             &fixture_config,
             Tier::Fast,
             Some(&case.file),
-            checkers,
+            &checkers,
         );
         if !result.errors.is_empty() {
             errors.extend(

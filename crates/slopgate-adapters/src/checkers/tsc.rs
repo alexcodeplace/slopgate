@@ -506,6 +506,7 @@ exit 2
             crate::checkers::index::CheckerRunOpts {
                 files: None,
                 mode: "full",
+                fast: false,
             },
         );
 

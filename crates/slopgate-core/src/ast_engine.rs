@@ -19,10 +19,6 @@ use std::path::{Path, PathBuf};
 
 const MISSING_BIN_MSG: &str = "ast-grep binary not found — AST rules cannot be evaluated";
 
-/// How many bytes of file names one ast-grep process takes. Every further process loads all
-/// rules again. Windows allows a command line of 32 KB, other systems at least 1 MB.
-const MAX_TARGET_BYTES: usize = if cfg!(windows) { 16_000 } else { 256 * 1024 };
-
 /// Outcome of [`run_ast_grep_scan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstGrepScanResult {
@@ -644,7 +640,7 @@ impl ScanRun<'_> {
                     .push("AST path exceeds argument size budget".into());
                 return;
             }
-            if bytes + target.len() + 1 > MAX_TARGET_BYTES {
+            if bytes + target.len() + 1 > crate::process::MAX_FILE_ARGUMENT_BYTES {
                 batches.push(vec![]);
                 bytes = 0;
             }
