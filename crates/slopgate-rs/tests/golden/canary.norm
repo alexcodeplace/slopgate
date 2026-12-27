@@ -4,9 +4,25 @@
 ╚═════════════════════════════════════════════════════╝
 
 ── ast ──
+[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:3
+  × // placeholder for now
+  ✓ Implement the real behavior now; remove the placeholder.
+
+[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:4
+  × // TODO: implement later
+  ✓ Implement the real behavior now; remove the placeholder.
+
+[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:5
+  × // not implemented
+  ✓ Implement the real behavior now; remove the placeholder.
+
 [HIGH] slopgate-canary rules/baseline/fixtures/src/canary.tsx:6
   × export const x = __SLOPGATE_AST_CANARY__;
   ✓ self-test only — must only ever match fixtures/
+
+[HIGH] ts-suppress-added rules/baseline/fixtures/src/canary.tsx:12
+  × // @ts-ignore
+  ✓ Fix the underlying type error; remove the suppression.
 
 [HIGH] inner-html-assignment rules/baseline/fixtures/src/canary.tsx:15
   × function bad(el: HTMLElement) { el.innerHTML = '<b>hi</b>'; }
@@ -24,34 +40,14 @@
   × fdescribe('focused suite shorthand canary', () => {});
   ✓ Replace fit/fdescribe with test/it/describe before committing so the full test suite runs.
 
+[HIGH] console-call rules/baseline/fixtures/src/canary.tsx:28
+  × console.log(user.phone, user.email);
+  ✓ Remove it, or use the logger of the project.
+
 ── regex ──
-[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:3
-  × // placeholder for now
-  ✓ Implement the real behavior now; remove the placeholder.
-
-[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:4
-  × // TODO: implement later
-  ✓ Implement the real behavior now; remove the placeholder.
-
-[CRITICAL] no-stubs-placeholder rules/baseline/fixtures/src/canary.tsx:5
-  × // not implemented
-  ✓ Implement the real behavior now; remove the placeholder.
-
-[HIGH] ts-suppress-added rules/baseline/fixtures/src/canary.tsx:12
-  × // @ts-ignore
-  ✓ Fix the underlying type error; remove the suppression.
-
 [CRITICAL] live-secret-literal rules/baseline/fixtures/src/canary.tsx:23
   × const _sk = "sk_live_aaaaaaaaaaaa";
   ✓ Move to a secret manager or environment variable; never commit live keys.
-
-[CRITICAL] eval-dynamic-code rules/baseline/fixtures/src/canary.tsx:25
-  × // eval(userCode);  — commented to avoid actual eval in fixture
-  ✓ Eliminate eval(); use static dispatch tables or data-driven config.
-
-[CRITICAL] eval-dynamic-code rules/baseline/fixtures/src/canary.tsx:26
-  × const _evalStr = 'eval(userCode)';
-  ✓ Eliminate eval(); use static dispatch tables or data-driven config.
 
 [HIGH] pii-in-logs rules/baseline/fixtures/src/canary.tsx:28
   × console.log(user.phone, user.email);
@@ -65,6 +61,5 @@
   × const _wh = "createHash('md5').update(data)";
   ✓ Use SHA-256+ for integrity; bcrypt/argon2/scrypt for passwords.
 
-15 violation(s) in 1 file(s). Fix now while context is hot.
+14 violation(s) in 1 file(s). Fix now while context is hot.
 False positive? NEVER edit suppressions.json yourself — ask the user via AskUserQuestion.
-

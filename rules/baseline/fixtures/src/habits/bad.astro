@@ -1,0 +1,22 @@
+---
+import Layout from "./Layout.astro";
+const value: any = Astro.props.row;
+try { read(); parse(); } catch {}
+// @ts-ignore
+const size = value.size;
+---
+<!doctype html>
+<Layout title={value as any}> <!-- as any -->
+  <p>as good as any, it's rows[0]!</p>
+  <br>
+  {items.map((item: any) => <li class="a">{item.name!} it's</li>)}
+  {ready && <img src="/a.png">}
+  <style>.any { color: red }</style>
+  <script>
+    // TODO: implement the menu
+    console.log(window.state);
+    save().catch(() => {});
+    eval(code);
+    items.forEach(async (item) => { await store(item); });
+  </script>
+</Layout>

@@ -172,6 +172,17 @@ pub fn validate_registry(config: &ResolvedConfig, checkers: &[Checker]) -> Resul
     }
 }
 
+/// A configuration that asks for nothing would pass whatever the code looks like.
+fn asks_for_a_check(config: &ResolvedConfig) -> bool {
+    !config.patterns.is_empty()
+        || (config.ast_enabled && !config.ast_rule_dirs.is_empty())
+        || config
+            .checkers
+            .values()
+            .any(|cfg| cfg != &Value::Bool(false))
+        || !config.external_adapters.is_empty()
+}
+
 fn required(cfg: &Value) -> bool {
     cfg.get("required").and_then(Value::as_bool).unwrap_or(true)
 }
@@ -219,6 +230,12 @@ pub fn collect_violations(
     let mut result = CollectResult::default();
     if let Err(errors) = validate_registry(config, checkers) {
         result.errors = errors;
+        return result;
+    }
+    if !asks_for_a_check(config) {
+        result.errors.push(
+            "the configuration has no rule and no checker, so nothing would be checked; enable a baseline pack, rules, astEnabled or a checker".into(),
+        );
         return result;
     }
     let proposed = if mode == Mode::Staged {
@@ -356,7 +373,7 @@ pub fn collect_violations(
                 });
                 continue;
             }
-            if tier == Tier::Commit {
+            if tier == Tier::Commit || checker.fast {
                 work.push(Work::Builtin(checker, cfg));
             } else {
                 result.coverage.push(Coverage {
@@ -386,7 +403,11 @@ pub fn collect_violations(
             });
         }
     }
-    let reads_project = work.iter().any(|item| item.scope() != CheckerScope::Files);
+    // In the commit tier a checker of the fast tier may also load what its files import.
+    let reads_project = work.iter().any(|item| {
+        item.scope() != CheckerScope::Files
+            || matches!(item, Work::Builtin(checker, _) if checker.fast && tier == Tier::Commit)
+    });
     if let (Some(commit), true) = (&proposed, reads_project) {
         match commit.count_paths_outside(Path::new(&config.repo_root)) {
             Ok(0) => {}
@@ -423,15 +444,18 @@ pub fn collect_violations(
                         ..Default::default()
                     };
                 }
+                let fast = tier == Tier::Fast;
                 let opts = if checker.scope == CheckerScope::Files {
                     CheckerRunOpts {
                         files: Some(&files),
                         mode: mode_str(mode),
+                        fast,
                     }
                 } else {
                     CheckerRunOpts {
                         files: None,
                         mode: "full",
+                        fast,
                     }
                 };
                 (checker.run)(&worker_config, cfg, opts)
@@ -499,6 +523,15 @@ pub fn collect_violations(
                 Work::Builtin(_, _) => format!("checker:{}", item.id()),
                 Work::External(_, _) => format!("adapter:{}", item.id()),
             };
+        }
+        if let (Work::Builtin(checker, _), "complete") = (item, status) {
+            if let Some(keep) = checker.keep_shared {
+                let (shared, others) = std::mem::take(&mut result.violations)
+                    .into_iter()
+                    .partition(|v| matches!(v.engine.as_str(), "regex" | "ast"));
+                result.violations = keep(&output.violations, shared);
+                result.violations.extend::<Vec<_>>(others);
+            }
         }
         result.violations.extend(output.violations);
     }
@@ -824,7 +857,8 @@ mod tests {
 
     fn setup_repo(root: &Path) -> ResolvedConfig {
         fs::create_dir_all(root.join("src")).unwrap();
-        test_config(root, &fixture_toml())
+        // The text rules leave code to the structural rules only where those run.
+        test_config(root, &format!("astEnabled = false\n{}", fixture_toml()))
     }
 
     fn capture_stderr<F>(f: F) -> (GateResult, String)

@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: <video>/<iframe> without width/height — causes layout shift (CLS)
 note: '{"severity":"high","category":"convention","resolution":"Reserve the footprint: set width and height (or a CSS aspect-ratio / fixed min-height) so the page does not jump as the media loads (ANTI-SLOP UX §13)."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

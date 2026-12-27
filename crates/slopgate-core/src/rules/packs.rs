@@ -54,6 +54,7 @@ pub type UxPacks = BTreeMap<String, UxPack>;
 const BASELINE_JSON: &str = include_str!("baseline.json");
 const STACK_JSON: &str = include_str!("stack.json");
 const UX_JSON: &str = include_str!("ux.json");
+const STRUCTURAL_JSON: &str = include_str!("structural.json");
 
 pub fn baseline_packs() -> Packs {
     serde_json::from_str(BASELINE_JSON).expect("baseline.json")
@@ -65,6 +66,13 @@ pub fn stack_packs() -> Packs {
 
 pub fn ux_packs() -> UxPacks {
     serde_json::from_str(UX_JSON).expect("ux.json")
+}
+
+/// Baseline packs with structural rules in `rules/packs/<pack>`, and the files those rules
+/// read. A text rule of the same pack leaves these files to them, because it cannot tell
+/// code from a comment or a string.
+pub fn structural_packs() -> BTreeMap<String, Vec<String>> {
+    serde_json::from_str(STRUCTURAL_JSON).expect("structural.json")
 }
 
 /// Load a project rule pack (same keyed-map JSON shape as baseline.json) from disk.

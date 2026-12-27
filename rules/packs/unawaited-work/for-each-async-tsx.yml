@@ -1,0 +1,26 @@
+id: for-each-async-tsx
+language: tsx
+severity: error
+message: 'forEach does not wait for an async callback'
+note: '{"id":"for-each-async","severity":"high","category":"convention","resolution":"Use for...of with await, or await Promise.all(items.map(...))."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  any:
+    - kind: arrow_function
+    - kind: function_expression
+  regex: ^async\b
+  inside:
+    kind: arguments
+    inside:
+      kind: call_expression
+      has:
+        field: function
+        kind: member_expression
+        has:
+          field: property
+          regex: ^forEach$

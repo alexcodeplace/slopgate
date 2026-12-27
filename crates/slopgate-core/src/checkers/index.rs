@@ -32,11 +32,21 @@ pub enum CheckerScope {
 pub struct CheckerRunOpts<'a> {
     pub files: Option<&'a [String]>,
     pub mode: &'a str,
+    /// The fast tier, where a checker must not load a project.
+    pub fast: bool,
 }
 
+/// Takes the checker's own findings and those of the shared engines, and returns the shared
+/// ones that the checker does not report itself. Called only after a complete run.
+pub type KeepShared = fn(&[Violation], Vec<Violation>) -> Vec<Violation>;
+
+#[derive(Clone, Copy)]
 pub struct Checker {
     pub id: &'static str,
     pub scope: CheckerScope,
+    /// Whether it also runs in the fast tier.
+    pub fast: bool,
     pub detect: fn(&ResolvedConfig, &Value) -> DetectResult,
     pub run: fn(&ResolvedConfig, &Value, CheckerRunOpts<'_>) -> CheckerRunResult,
+    pub keep_shared: Option<KeepShared>,
 }

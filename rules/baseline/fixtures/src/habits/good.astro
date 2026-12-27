@@ -1,0 +1,10 @@
+---
+// This page is as good as any other: any word goes.
+const rows = await load();
+const text = "console.log(1); rows[0]!";
+---
+<p title="as any">as any, rows[0]! and console.log(text)</p>
+<!-- // @ts-ignore  eval(code)  for now -->
+{rows.map((row) => <li>{row.name ?? "Guest"} as any</li>)}
+<style>/* TODO: implement */ .a { color: red }</style>
+<script type="application/json">{ "as any": "eval(code)" }</script>

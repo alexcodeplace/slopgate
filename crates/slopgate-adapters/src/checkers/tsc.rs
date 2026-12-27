@@ -401,6 +401,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
         let det = detect(&config, &serde_json::json!({}));
         assert!(!det.available);
@@ -491,6 +492,7 @@ exit 2
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
         let cfg = serde_json::json!({
             "tsconfig": configs,
@@ -504,6 +506,7 @@ exit 2
             crate::checkers::index::CheckerRunOpts {
                 files: None,
                 mode: "full",
+                fast: false,
             },
         );
 

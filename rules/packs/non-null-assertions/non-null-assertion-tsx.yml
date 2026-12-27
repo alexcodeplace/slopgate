@@ -1,0 +1,13 @@
+id: non-null-assertion-tsx
+language: tsx
+severity: error
+message: '`!` claims that a value is there'
+note: '{"id":"non-null-assertion","severity":"high","category":"convention","resolution":"Handle the missing value: return early, throw with a reason, or use ?. and ??."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+rule:
+  kind: non_null_expression

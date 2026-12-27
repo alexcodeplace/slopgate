@@ -6,6 +6,7 @@ use slopgate_adapters::audit::run::run_audit;
 use slopgate_adapters::checkers::index::CHECKERS;
 use slopgate_adapters::init::run::{engine_root, run_init_io};
 use slopgate_adapters::selftest::run_self_test;
+use slopgate_adapters::source_views::SOURCE_VIEWS;
 use slopgate_core::config::{resolve_config, resolve_config_for_file, ResolvedConfig};
 use slopgate_core::gate::{run_gate, snapshot_violations, Mode, Tier};
 use slopgate_core::harvest::{check as check_harvest, record as record_defect, DefectRecord};
@@ -16,8 +17,8 @@ use slopgate_core::install::agent_hooks::{
 use slopgate_core::install::hooks::{install_pre_commit_hook, HookInstallAction};
 use slopgate_core::install::skills::{default_skills_dest_in, install_skills, SkillInstallAction};
 use slopgate_core::ratchet::{
-    filter_new, fingerprint_violation, load_baseline, write_baseline, write_baseline_raw,
-    BaselineEntry,
+    accepted_fingerprints, filter_new, fingerprint_violation, load_baseline, write_baseline,
+    write_baseline_raw, BaselineEntry,
 };
 use slopgate_core::stats::query::{
     aggregate, aggregate_dashboard, format_dashboard, format_stats, Row, DIMENSIONS,
@@ -167,7 +168,10 @@ fn require_config_with(
         );
         return ConfigResult::Exit(2);
     };
-    match resolve(config_path) {
+    match resolve(config_path).map(|mut config| {
+        config.source_views = SOURCE_VIEWS.to_vec();
+        config
+    }) {
         Ok(config) => match slopgate_core::gate::validate_registry(&config, CHECKERS) {
             Ok(()) => ConfigResult::Ok(Box::new(config)),
             Err(errors) => {
@@ -504,9 +508,9 @@ fn dispatch(
             };
             let mut current: HashMap<String, u32> = HashMap::new();
             for finding in &snap {
-                *current
-                    .entry(fingerprint_violation(finding, None))
-                    .or_default() += 1;
+                for fingerprint in accepted_fingerprints(finding, None) {
+                    *current.entry(fingerprint).or_default() += 1;
+                }
             }
             let old_count: u32 = bl.entries.values().map(|entry| entry.count).sum();
             let kept: HashMap<String, BaselineEntry> = bl

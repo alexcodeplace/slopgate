@@ -371,6 +371,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         }
     }
 
@@ -455,6 +456,7 @@ printf '{"duplicates":[{"lines":8,"firstFile":{"name":"%s","start":2,"end":9},"s
             CheckerRunOpts {
                 files: None,
                 mode: "staged",
+                fast: false,
             },
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);

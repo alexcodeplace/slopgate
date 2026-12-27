@@ -7,6 +7,7 @@ pub mod index;
 pub mod jscpd;
 pub mod knip;
 pub mod leakscan;
+pub mod oxlint;
 pub mod shared;
 pub mod shellcheck;
 pub mod tsc;

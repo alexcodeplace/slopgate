@@ -1,0 +1,61 @@
+id: caught-error-only-logged-tsx
+language: tsx
+severity: error
+message: 'Caught error is only logged'
+note: '{"id":"caught-error-only-logged","severity":"high","category":"convention","resolution":"The code goes on as if nothing had failed. Rethrow, return a named failure, or end the operation."}'
+files:
+  - '**/*.tsx'
+ignores:
+  - '**/*.test.*'
+  - '**/*.spec.*'
+  - '**/__tests__/**'
+utils:
+  log-call:
+    kind: call_expression
+    has:
+      field: function
+      regex: '^(?:[\w$]+\.)*(?:console|log|logger)\.\w+$'
+  only-logs:
+    kind: statement_block
+    has:
+      kind: expression_statement
+      has:
+        matches: log-call
+    not:
+      has:
+        not:
+          any:
+            - kind: comment
+            - regex: '^[{}]$'
+            - kind: expression_statement
+              has:
+                matches: log-call
+rule:
+  any:
+    - kind: catch_clause
+      has:
+        field: body
+        matches: only-logs
+    - any:
+        - kind: arrow_function
+          has:
+            field: body
+            any:
+              - matches: only-logs
+              - matches: log-call
+        - kind: function_expression
+          has:
+            field: body
+            matches: only-logs
+        - kind: member_expression
+          regex: '^(?:[\w$]+\.)*(?:console|log|logger)\.\w+$'
+      inside:
+        kind: arguments
+        inside:
+          kind: call_expression
+          has:
+            field: function
+            kind: member_expression
+            has:
+              field: property
+              regex: ^catch$

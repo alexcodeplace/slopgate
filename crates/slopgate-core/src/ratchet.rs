@@ -45,6 +45,18 @@ pub fn fingerprint_violation(v: &Violation, file_override: Option<&str>) -> Stri
     )
 }
 
+/// Every fingerprint under which a finding may have been accepted. A structural rule that took
+/// over the ID of a text rule reports the same line, so what was accepted stays accepted.
+pub fn accepted_fingerprints(v: &Violation, file_override: Option<&str>) -> Vec<String> {
+    let mut fingerprints = vec![fingerprint_violation(v, file_override)];
+    if v.engine == "ast" {
+        let mut text_finding = v.clone();
+        text_finding.engine = "regex".into();
+        fingerprints.push(fingerprint_violation(&text_finding, file_override));
+    }
+    fingerprints
+}
+
 fn one() -> u32 {
     1
 }
@@ -186,15 +198,12 @@ pub fn filter_new(
     let mut consumed: HashMap<String, u32> = HashMap::new();
 
     for v in violations {
-        let fp = fingerprint_violation(v, None);
-        let candidates = [
-            Some(fp),
-            renames
-                .get(&v.file)
-                .map(|old| fingerprint_violation(v, Some(old))),
-        ];
+        let mut candidates = accepted_fingerprints(v, None);
+        if let Some(old) = renames.get(&v.file) {
+            candidates.extend(accepted_fingerprints(v, Some(old)));
+        }
         let mut hit = false;
-        for fingerprint in candidates.into_iter().flatten() {
+        for fingerprint in candidates {
             if let Some(entry) = entries.get(&fingerprint) {
                 let used = consumed.entry(fingerprint).or_default();
                 if *used < entry.count

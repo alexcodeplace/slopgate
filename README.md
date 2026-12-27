@@ -49,6 +49,25 @@ staged = ["critical", "high"]
 
 Place this at `.slopgate/config.toml`. Scan roots are repository-relative. Rule, fixture and suppression paths are configuration-directory-relative. Empty `exts` selects all files under the roots; narrow roots/extensions or exclusions when a tree contains generated/binary assets. Tests are not globally excluded. Rule-owned `scanTestFiles`, include globs and exclude globs determine each text rule's scope.
 
+### Packs for the usual mistakes in TypeScript
+
+`baseline = [...]` switches on shipped packs. These need `astEnabled = true` (the default) and ast-grep, and read `.ts`, `.tsx`, `.mts`, `.cts` and `.astro`:
+
+| Pack | Reports |
+|---|---|
+| `as-any` | `any` in every position: cast, annotation, generic argument, default |
+| `ts-suppress` | `@ts-ignore`, `@ts-expect-error` and `@ts-nocheck` where the compiler obeys them |
+| `no-stubs` | "not implemented", "TODO: implement" and similar in a comment, or in an error or response |
+| `eval-ban` | `eval`, `new Function` |
+| `non-null-assertions` | `x!` |
+| `swallowed-errors` | `.catch(() => {})`; a caught error that is only logged |
+| `no-console` | `console.*` |
+| `unawaited-work` | `forEach(async …)` |
+
+An empty `catch` is reported without a pack. Test files are left alone. The first four packs also have text rules, which still serve other file types and `astEnabled = false`; a text rule cannot tell code from a sentence. In `.astro` files the frontmatter, the scripts and the expressions in the markup are read, the markup itself is not. What needs types is not guessed: `any` that comes out of a library, a missing `await`, `x as Type`, `value || 5`, an incomplete `switch`.
+
+Do not copy shipped rules into `astRules`. An unchanged copy is loaded once; a changed one with the same ID is an error that names both files. Use `astDisable = ["rule-id"]` to switch one off, and an ID of your own for your version.
+
 Built-in stack policies are opt-in. Astryx projects that want Slopgate to reject imports from competing UI/design systems and styling engines can enable:
 
 ```toml
@@ -75,11 +94,11 @@ A project-owned JSON regex pack is supported:
 
 Regex rules are line-scoped text policies, not type checking. Compatible expressions use a linear engine; advanced expressions use a bounded compatibility engine. Evaluation/resource errors make the scan incomplete. Pattern semantics, path globs and positive/negative cases must be tested. Intentional ID collisions require a reviewed `ruleOverrides = ["rule-id"]` declaration; accidental overrides fail configuration.
 
-For structural rules, provision ast-grep and set `astEnabled = true` plus `astRules = "./rules/ast"`. The same selected files reach the structural engine regardless of language extension. Its inspection details show what was actually scanned; discovered files are not automatically analyzed by every rule. A configured missing rule directory is an error.
+For structural rules, provision ast-grep and set `astEnabled = true` plus `astRules = "./rules/ast"`. The same selected files reach the structural engine regardless of language extension. A rule is written for one language; for `.astro` files that language is `typescript`. Its inspection details show what was actually scanned; discovered files are not automatically analyzed by every rule. A configured missing rule directory is an error, and so is a configuration that enables no rule and no checker.
 
 ## Specialized checks
 
-Built-ins include `tsc`, `cargo-check`, Knip, dependency-cruiser, jscpd, type-coverage, leakscan, ShellCheck, actionlint, typos and diff-shape. The exact configured IDs/scopes are listed by `capabilities` and `doctor`.
+Built-ins include `tsc`, `cargo-check`, Knip, oxlint, dependency-cruiser, jscpd, type-coverage, leakscan, ShellCheck, actionlint, typos and diff-shape. The exact configured IDs/scopes are listed by `capabilities` and `doctor`.
 
 ```toml
 [checkers.tsc]
@@ -94,6 +113,25 @@ timeout = 120
 ```
 
 TypeScript resolves project scope through the selected compiler and checks its configured projects, not just changed files. Empty or unresolved scope cannot silently pass. Reference-containing projects require explicit `build = true`, selecting TypeScript reference/build semantics; build output and build-info topology remain TypeScript-owned in that mode. Cargo checks the configured workspace offline and locked; provision dependencies first. Required checks default to required. An explicit optional check (`required = false`) may fail without blocking, but that outcome remains visible.
+
+oxlint adds what needs types. Install `oxlint` and `oxlint-tsgolint` in the project and name every rule here; oxlint's own configuration files are not read:
+
+```toml
+[checkers.oxlint.rules]
+"typescript/no-explicit-any" = "error"
+"typescript/no-non-null-assertion" = "error"
+"typescript/no-unsafe-type-assertion" = "error"
+"typescript/no-unsafe-assignment" = "error"
+"typescript/no-unsafe-member-access" = "error"
+"typescript/no-floating-promises" = "error"
+"typescript/no-misused-promises" = "error"
+"typescript/prefer-nullish-coalescing" = "error"
+"typescript/switch-exhaustiveness-check" = "error"
+```
+
+`error` is reported as `high`, `warn` as `medium`. An edit (`--file`) is read alone and without types. A commit (`--staged`) reads its own files with types. `scan --scope repo` reads every JavaScript and TypeScript file below the roots that `exts` admits, with types; run it in CI, because only it sees that a changed type breaks a file that did not change. In a large project the types of one commit can take seconds and more than 1 GB; `types = "repository"` in `[checkers.oxlint]` leaves them to that scan, and the commit says how many rules wait. The default is `types = "commit"`.
+
+oxlint 1.76 or newer is needed. An older or missing oxlint, a rule that did not run, an unknown rule and a file that does not parse are incomplete, not clean. So is a report above 8 MB, some 20,000 findings; read it in parts, with fewer rules or fewer `roots` at a time. Test files are left alone, and `.astro` files are left to the packs. oxlint skips files with `.min.`, `-min.` or `_min.` in their name; the result says how many. `eslint-disable` comments are ignored; an `oxlint-disable` comment is itself reported as `oxlint/disable-comment`. A finding of a pack is dropped when oxlint reports the same mistake on the same line at least as severely.
 
 The [adapter protocol](docs/adapter-protocol.md) documents executable integrations, scopes, tiers, validation, resource limits and exact fixture contracts.
 

@@ -102,7 +102,7 @@ fn node_invocation(bin: &Path, args: &[&str]) -> Result<(PathBuf, Vec<String>), 
         .and_then(|name| name.to_str())
         .ok_or("invalid npm shim name")?;
     let package = match name {
-        "tsc" => "typescript", "knip" => "knip", "jscpd" => "jscpd",
+        "tsc" => "typescript", "knip" => "knip", "oxlint" => "oxlint", "jscpd" => "jscpd",
         "depcruise" | "dependency-cruise" => "dependency-cruiser", "type-coverage" => "type-coverage",
         _ => return Err(format!("unsupported command shim {name}; configure a native executable or explicit interpreter")),
     };
@@ -148,6 +148,17 @@ fn node_invocation(bin: &Path, args: &[&str]) -> Result<(PathBuf, Vec<String>), 
 }
 
 pub fn run_tool(bin: &Path, args: &[&str], cwd: Option<&Path>, timeout_ms: Option<u64>) -> ToolOut {
+    run_tool_with_variables(bin, args, cwd, timeout_ms, &[])
+}
+
+/// Like [`run_tool`], with these variables added to the environment of the process.
+pub fn run_tool_with_variables(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout_ms: Option<u64>,
+    variables: &[(&str, &str)],
+) -> ToolOut {
     #[cfg(windows)]
     {
         let (binary, arguments) = match node_invocation(bin, args) {
@@ -163,10 +174,10 @@ pub fn run_tool(bin: &Path, args: &[&str], cwd: Option<&Path>, timeout_ms: Optio
             }
         };
         let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
-        slopgate_core::process::run_tool(&binary, &refs, cwd, timeout_ms)
+        slopgate_core::process::run_tool_with_variables(&binary, &refs, cwd, timeout_ms, variables)
     }
     #[cfg(not(windows))]
-    slopgate_core::process::run_tool(bin, args, cwd, timeout_ms)
+    slopgate_core::process::run_tool_with_variables(bin, args, cwd, timeout_ms, variables)
 }
 
 pub fn run_json_tool(

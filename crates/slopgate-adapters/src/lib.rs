@@ -5,3 +5,4 @@ pub mod checkers;
 pub mod init;
 pub mod selftest;
 pub mod severity;
+pub mod source_views;

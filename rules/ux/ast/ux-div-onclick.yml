@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: onClick on a <div>/<span> — not keyboard-focusable, breaks a11y
 note: '{"severity":"high","category":"convention","resolution":"Use a native <button> (or add role + tabIndex + onKeyDown). Semantic HTML first — ANTI-SLOP UX §11."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:

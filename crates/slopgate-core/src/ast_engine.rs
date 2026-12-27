@@ -7,10 +7,12 @@ mod loadable_rules;
 
 use crate::config::ResolvedConfig;
 use crate::report::Violation;
+use crate::source_view::SourceView;
 use crate::temp::with_temp_dir_in;
 use applicable_rules::{RuleFile, RuleFiles};
 use loadable_rules::LoadRecord;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,8 +75,6 @@ pub fn resolve_ast_grep_bin(repo_root: &Path) -> (Option<PathBuf>, String) {
 struct AstGrep {
     path: PathBuf,
     source: &'static str,
-    /// Known only where the search had to ask for it.
-    version: Option<String>,
 }
 
 fn find_ast_grep(repo_root: &Path, path_env: Option<&OsStr>) -> Option<AstGrep> {
@@ -82,26 +82,27 @@ fn find_ast_grep(repo_root: &Path, path_env: Option<&OsStr>) -> Option<AstGrep> 
         return Some(AstGrep {
             path,
             source: "local",
-            version: None,
         });
     }
     let path = path_env
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    std::env::split_paths(&path).find_map(|directory| {
-        let path = directory.join(if cfg!(windows) {
-            "ast-grep.exe"
-        } else {
-            "ast-grep"
-        });
-        let version = Some(reported_version(&path, repo_root)?);
-        Some(AstGrep {
+    std::env::split_paths(&path)
+        .map(|directory| {
+            directory.join(if cfg!(windows) {
+                "ast-grep.exe"
+            } else {
+                "ast-grep"
+            })
+        })
+        // Asking it for its version would cost as much as loading twenty rules, and the scan
+        // itself fails when the program does not run.
+        .find(|path| path.is_file())
+        .map(|path| AstGrep {
             path,
             source: "path",
-            version,
         })
-    })
 }
 
 /// What an ast-grep executable answers when asked for its version. `None` if it does not run.
@@ -173,6 +174,7 @@ pub fn parse_ast_grep_json(matches: &Value) -> AstGrepParseResult {
     }
     let mut violations = Vec::new();
     let mut errors = Vec::new();
+    let mut shared_ids = HashSet::new();
 
     for m in items {
         let Some(obj) = m.as_object() else {
@@ -198,7 +200,7 @@ pub fn parse_ast_grep_json(matches: &Value) -> AstGrepParseResult {
             errors.push("AST finding lacks a valid rule, file or location".into());
             continue;
         }
-        let rule_id = obj
+        let mut rule_id = obj
             .get("ruleId")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
@@ -257,6 +259,21 @@ pub fn parse_ast_grep_json(matches: &Value) -> AstGrepParseResult {
             .and_then(|f| f.as_str())
             .unwrap_or("")
             .to_string();
+
+        // ast-grep needs one rule for each language, each with its own ID. Such rules name the
+        // policy they share, and like a text rule it is reported once for a line.
+        if let Some(id) = meta.get("id") {
+            match id.as_str().filter(|id| !id.is_empty()) {
+                Some(id) => rule_id = id.to_string(),
+                None => {
+                    errors.push(format!("rule {rule_id}: the ID in its note is not a name"));
+                    continue;
+                }
+            }
+            if !shared_ids.insert((rule_id.clone(), file.clone(), line)) {
+                continue;
+            }
+        }
 
         let message = obj
             .get("message")
@@ -350,33 +367,36 @@ fn run_ast_grep_scan_in(
     let configured = config.ast_binary.as_ref().map(|binary| AstGrep {
         path: PathBuf::from(binary),
         source: "configured",
-        version: None,
     });
     let Some(ast_grep) =
         configured.or_else(|| find_ast_grep(repo_root, opts.path_env.as_deref().map(OsStr::new)))
     else {
         return failed(MISSING_BIN_MSG.to_string());
     };
-    let rules = match opts.rules {
-        RuleLoading::Complete => None,
-        RuleLoading::CompleteOnce(_) | RuleLoading::Applicable => {
-            RuleFiles::read(&config.ast_rule_dirs)
-        }
+    let rules = match RuleFiles::read(&config.ast_rule_dirs).map(RuleFiles::without_copies) {
+        Some(Err(error)) => return failed(error),
+        Some(Ok(rules)) => Some(rules),
+        None => None,
     };
     let record = match (&opts.rules, &rules) {
-        (RuleLoading::CompleteOnce(records), Some(rules)) => ast_grep
-            .version
-            .or_else(|| reported_version(&ast_grep.path, repo_root))
-            .and_then(|version| {
+        (RuleLoading::CompleteOnce(records), Some(rules)) => {
+            reported_version(&ast_grep.path, repo_root).and_then(|version| {
                 LoadRecord::new(records, &ast_grep.path, &version, &rules.digest())
-            }),
+            })
+        }
         _ => None,
     };
     let scan = ScanRun {
         bin: &ast_grep.path,
         repo_root,
         targets: &targets,
-        threads: config.checker_concurrency,
+        views: &config.source_views,
+        // A thread without a file of its own only costs its start.
+        threads: if opts.raw_targets {
+            config.checker_concurrency
+        } else {
+            config.checker_concurrency.min(targets.len() as u32)
+        },
         budget_ms: opts.timeout_ms.unwrap_or(60_000),
         started: std::time::Instant::now(),
     };
@@ -387,16 +407,37 @@ fn run_ast_grep_scan_in(
         .filter(|_| may_narrow)
         .and_then(|rules| scan.with_applicable_rules(rules, temp_base.as_ref()));
     let mut result = narrowed.unwrap_or_else(|| {
-        let result = scan.execute(
-            RuleSource::Directories(&config.ast_rule_dirs),
-            temp_base.as_ref(),
-        );
+        let every_rule: Vec<&RuleFile>;
+        let source = match &rules {
+            Some(rules) if rules.has_copies() => {
+                every_rule = rules.files().iter().collect();
+                RuleSource::Selected(&every_rule)
+            }
+            _ => RuleSource::Directories(&config.ast_rule_dirs),
+        };
+        let mut result = scan.execute(source, temp_base.as_ref());
+        // ast-grep calls a scan with nothing to look for a success.
+        if result.available
+            && result.errors.is_empty()
+            && loaded_rules(&result.inspection) == Some(0)
+        {
+            result.errors.push(format!(
+                "ast-grep loaded no rule from {}; the folders are empty or an ignore file hides them",
+                config.ast_rule_dirs.join(", ")
+            ));
+        }
         if let (Some(rules), Some(record)) = (&rules, &record) {
             let complete = result.available
                 && result.errors.is_empty()
                 && loaded_rules(&result.inspection) == Some(rules.files().len());
             // The record is about the files ast-grep loaded, so nothing may have written them.
-            if complete && RuleFiles::read(&config.ast_rule_dirs).as_ref() == Some(rules) {
+            let unchanged = || {
+                RuleFiles::read(&config.ast_rule_dirs)
+                    .and_then(|rules| rules.without_copies().ok())
+                    .as_ref()
+                    == Some(rules)
+            };
+            if complete && unchanged() {
                 record.write();
             }
         }
@@ -452,6 +493,7 @@ struct ScanRun<'a> {
     bin: &'a Path,
     repo_root: &'a Path,
     targets: &'a [String],
+    views: &'a [SourceView],
     threads: u32,
     budget_ms: u64,
     started: std::time::Instant,
@@ -495,13 +537,6 @@ impl ScanRun<'_> {
     }
 
     fn execute(&self, rules: RuleSource<'_>, temp_base: &Path) -> AstGrepScanResult {
-        let mut result = AstGrepScanResult {
-            available: true,
-            violations: vec![],
-            errors: vec![],
-            warnings: vec![],
-            inspection: vec![],
-        };
         let operation = with_temp_dir_in(temp_base, "slopgate-sg-", |directory| {
             let narrowed;
             let directories = match rules {
@@ -514,112 +549,67 @@ impl ScanRun<'_> {
                     &narrowed
                 }
             };
-            let sg_config = directory.join("sgconfig.yml");
+            let view_of =
+                |target: &String| self.views.iter().find(|view| target.ends_with(view.suffix));
+            let (viewed, plain): (Vec<&String>, Vec<&String>) = self
+                .targets
+                .iter()
+                .partition(|target| view_of(target).is_some());
+            let mut result = AstGrepScanResult {
+                available: true,
+                violations: vec![],
+                errors: vec![],
+                warnings: vec![],
+                inspection: vec![],
+            };
             // JSON strings/arrays are valid YAML and cannot inject configuration via
             // a quote, colon or newline in the rule-directory path.
-            let yaml = format!(
-                "ruleDirs: {}\n",
-                serde_json::to_string(directories).expect("string array serialization")
-            );
-            if let Err(error) = fs::write(&sg_config, yaml) {
-                return failed(format!("AST configuration: {error}"));
+            let mut configuration = json!({ "ruleDirs": directories });
+            if !plain.is_empty() {
+                let config = directory.join("sgconfig.yml");
+                if let Err(error) = fs::write(&config, configuration.to_string()) {
+                    return failed(format!("AST configuration: {error}"));
+                }
+                self.scan(&config, self.repo_root, &plain, &mut result);
             }
-            let mut batches: Vec<Vec<String>> = vec![vec![]];
-            let mut bytes = 0usize;
-            for target in self.targets {
-                if target.len() > 12_000 {
-                    return failed("AST path exceeds argument size budget".into());
+            if !viewed.is_empty() && result.errors.is_empty() {
+                let mut globs: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                for view in self.views {
+                    let suffix = format!("*{}", view.suffix);
+                    globs.entry(view.language).or_default().push(suffix);
                 }
-                if bytes + target.len() + 1 > 16_000 {
-                    batches.push(vec![]);
-                    bytes = 0;
+                configuration["languageGlobs"] = json!(globs);
+                let config = directory.join("sgconfig-views.yml");
+                if let Err(error) = fs::write(&config, configuration.to_string()) {
+                    return failed(format!("AST configuration: {error}"));
                 }
-                batches
-                    .last_mut()
-                    .expect("nonempty batches")
-                    .push(target.clone());
-                bytes += target.len() + 1;
-            }
-            for batch in batches {
-                let budget = self.budget_ms;
-                let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let remaining = budget.saturating_sub(elapsed);
-                if remaining == 0 {
-                    result.errors.push(format!(
-                        "AST scan exceeded its total {budget} ms execution deadline"
-                    ));
-                    break;
-                }
-                let mut args = vec![
-                    "scan".to_string(),
-                    "--config".into(),
-                    sg_config.to_string_lossy().into_owned(),
-                    "--json=compact".into(),
-                    "--inspect=summary".into(),
-                    "--threads".into(),
-                    self.threads.to_string(),
-                ];
-                for ignored in ["hidden", "dot", "exclude", "global", "parent", "vcs"] {
-                    args.push("--no-ignore".into());
-                    args.push(ignored.into());
-                }
-                args.push("--".into());
-                args.extend(batch);
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let output = crate::process::run_tool(
-                    self.bin,
-                    &refs,
-                    Some(self.repo_root),
-                    Some(remaining),
-                );
-                if !output.ok {
-                    result.errors.push(format!(
-                        "AST execution incomplete: {}",
-                        output.error.unwrap_or_default()
-                    ));
-                    break;
-                }
-                if !matches!(output.status, Some(0 | 1)) {
-                    result.errors.push(format!(
-                        "AST execution failed with exit {:?}: {}",
-                        output.status,
-                        output.stderr.chars().take(1000).collect::<String>()
-                    ));
-                    break;
-                }
-                let value: Value = match serde_json::from_str(output.stdout.trim()) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        result
-                            .errors
-                            .push(format!("AST emitted malformed JSON: {error}"));
-                        break;
-                    }
-                };
-                let parsed = parse_ast_grep_json(&value);
-                if output.status == Some(1) && parsed.violations.is_empty() {
-                    result
-                        .errors
-                        .push("AST reported rule errors but returned no findings".into());
-                }
-                result.violations.extend(parsed.violations);
-                result.errors.extend(parsed.errors);
-                for line in output.stderr.lines().filter(|line| !line.trim().is_empty()) {
-                    if line.starts_with("sg: ") {
-                        result.inspection.push(line.to_string());
-                    } else if line.starts_with("Error:") && line.contains("error(s) found in code")
-                    { /* a successful scan with findings */
-                    } else if line.starts_with("Help: Scan succeeded") { /* explanatory success diagnostic */
-                    } else if is_launcher_notice(line) {
-                        if !result.warnings.iter().any(|warning| warning == line) {
-                            result.warnings.push(line.to_string());
-                        }
-                    } else {
-                        result.errors.push(format!("AST diagnostic: {line}"));
+                // The views keep the paths of their sources, so path lists apply to them.
+                let root = directory.join("views");
+                let mut sources = BTreeMap::new();
+                for target in &viewed {
+                    let view = view_of(target).expect("a viewed target has a view");
+                    let written = fs::read_to_string(self.repo_root.join(target.as_str()))
+                        .and_then(|source| {
+                            let path = root.join(target.as_str());
+                            fs::create_dir_all(path.parent().unwrap_or(&root))?;
+                            fs::write(path, (view.code)(&source))?;
+                            sources.insert(target.as_str(), source);
+                            Ok(())
+                        });
+                    if let Err(error) = written {
+                        return failed(format!("AST source {target:?}: {error}"));
                     }
                 }
-                if !result.errors.is_empty() {
-                    break;
+                let first = result.violations.len();
+                self.scan(&config, &root, &viewed, &mut result);
+                for finding in &mut result.violations[first..] {
+                    // Reports and accepted findings are about the file, not about its view.
+                    let line = sources
+                        .get(finding.file.as_str())
+                        .and_then(|source| source.lines().nth(finding.line as usize - 1))
+                        .unwrap_or_default();
+                    finding.full_line = line.to_string();
+                    finding.text = truncate_chars(line.trim(), 90);
                 }
             }
             result
@@ -630,6 +620,115 @@ impl ScanRun<'_> {
         match operation {
             Ok(result) => result,
             Err(error) => failed(format!("AST temporary workspace: {error}")),
+        }
+    }
+
+    /// Runs ast-grep below `root`, once unless the file names do not fit in one command.
+    fn scan(
+        &self,
+        config: &Path,
+        root: &Path,
+        targets: &[&String],
+        result: &mut AstGrepScanResult,
+    ) {
+        let mut batches: Vec<Vec<&str>> = vec![vec![]];
+        let mut bytes = 0usize;
+        for target in targets {
+            if target.len() > 12_000 {
+                result
+                    .errors
+                    .push("AST path exceeds argument size budget".into());
+                return;
+            }
+            if bytes + target.len() + 1 > crate::process::MAX_FILE_ARGUMENT_BYTES {
+                batches.push(vec![]);
+                bytes = 0;
+            }
+            batches.last_mut().expect("nonempty batches").push(target);
+            bytes += target.len() + 1;
+        }
+        let config = config.to_string_lossy();
+        let threads = self.threads.to_string();
+        for batch in batches {
+            let budget = self.budget_ms;
+            let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let remaining = budget.saturating_sub(elapsed);
+            if remaining == 0 {
+                result.errors.push(format!(
+                    "AST scan exceeded its total {budget} ms execution deadline"
+                ));
+                return;
+            }
+            let mut args = vec![
+                "scan",
+                "--config",
+                &config,
+                "--json=compact",
+                "--inspect=summary",
+                "--threads",
+                &threads,
+            ];
+            for ignored in ["hidden", "dot", "exclude", "global", "parent", "vcs"] {
+                args.extend(["--no-ignore", ignored]);
+            }
+            args.push("--");
+            args.extend(batch);
+            let output = crate::process::run_tool(self.bin, &args, Some(root), Some(remaining));
+            result.take(output);
+            if !result.errors.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+impl AstGrepScanResult {
+    /// Adds what one ast-grep process reported.
+    fn take(&mut self, output: crate::process::ToolOut) {
+        if !output.ok {
+            self.errors.push(format!(
+                "AST execution incomplete: {}",
+                output.error.unwrap_or_default()
+            ));
+            return;
+        }
+        if !matches!(output.status, Some(0 | 1)) {
+            self.errors.push(format!(
+                "AST execution failed with exit {:?}: {}",
+                output.status,
+                output.stderr.chars().take(1000).collect::<String>()
+            ));
+            return;
+        }
+        let value: Value = match serde_json::from_str(output.stdout.trim()) {
+            Ok(value) => value,
+            Err(error) => {
+                self.errors
+                    .push(format!("AST emitted malformed JSON: {error}"));
+                return;
+            }
+        };
+        let parsed = parse_ast_grep_json(&value);
+        if output.status == Some(1) && parsed.violations.is_empty() {
+            self.errors
+                .push("AST reported rule errors but returned no findings".into());
+        }
+        self.violations.extend(parsed.violations);
+        self.errors.extend(parsed.errors);
+        for line in output.stderr.lines().filter(|line| !line.trim().is_empty()) {
+            if line.starts_with("sg: ") {
+                self.inspection.push(line.to_string());
+            } else if line.starts_with("Error:") && line.contains("error(s) found in code") {
+                // A successful scan with findings.
+            } else if line.starts_with("Help: Scan succeeded") {
+                // The explanation of that success.
+            } else if is_launcher_notice(line) {
+                if !self.warnings.iter().any(|warning| warning == line) {
+                    self.warnings.push(line.to_string());
+                }
+            } else {
+                self.errors.push(format!("AST diagnostic: {line}"));
+            }
         }
     }
 }
@@ -773,6 +872,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
 
         let opts = AstGrepScanOpts {
@@ -812,6 +912,32 @@ mod tests {
         assert_eq!(v.text, "console.log('x')");
         assert_eq!(v.resolution, "Remove console");
         assert_eq!(v.engine, "ast");
+    }
+
+    #[test]
+    fn rules_that_share_an_id_report_a_line_once() {
+        let found = |rule: &str, line: u32, note: &str| {
+            json!({
+                "ruleId": rule, "severity": "error", "file": "a.x", "lines": "a\n",
+                "message": "m", "range": { "start": { "line": line } }, "note": note
+            })
+        };
+        let shared = r#"{"id":"policy","severity":"high"}"#;
+        let got = parse_ast_grep_json(&json!([
+            found("policy-one", 1, shared),
+            found("policy-two", 1, shared),
+            found("policy-one", 2, shared),
+            found("other", 1, "{}"),
+            found("other", 1, "{}"),
+        ]));
+        assert!(got.errors.is_empty(), "{:?}", got.errors);
+        let reported: Vec<_> = got.violations.iter().map(|v| (&*v.id, v.line)).collect();
+        assert_eq!(
+            reported,
+            [("policy", 2), ("policy", 3), ("other", 2), ("other", 2)]
+        );
+        let wrong = parse_ast_grep_json(&json!([found("r", 1, r#"{"id":7}"#)]));
+        assert_eq!((wrong.violations.len(), wrong.errors.len()), (0, 1));
     }
 
     #[test]
@@ -896,6 +1022,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
 
         let got = run_ast_grep_scan(&config, None, &AstGrepScanOpts::default());
@@ -945,6 +1072,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
 
         let got = run_ast_grep_scan_in(&config, None, &AstGrepScanOpts::default(), &not_a_dir);
@@ -1213,6 +1341,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
 
         fs::write(dir.path().join("README.md"), "arbitrary configured source").unwrap();
@@ -1258,6 +1387,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
 
         fs::create_dir_all(dir.path().join("src")).unwrap();

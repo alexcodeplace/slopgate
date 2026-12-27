@@ -1,0 +1,342 @@
+{
+ "version": 1,
+ "cases": {
+  "as-any-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/as-any.bad.ts",
+   "expected": [
+    { "id": "as-any-cast", "engine": "ast", "line": 2 },
+    { "id": "as-any-cast", "engine": "ast", "line": 3 },
+    { "id": "as-any-cast", "engine": "ast", "line": 4 },
+    { "id": "as-any-cast", "engine": "ast", "line": 5 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 6 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 7 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 8 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 9 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 10 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 11 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 12 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 13 },
+    { "id": "array-any-generic", "engine": "ast", "line": 14 },
+    { "id": "promise-any-generic", "engine": "ast", "line": 15 },
+    { "id": "record-string-any-generic", "engine": "ast", "line": 16 }
+   ]
+  },
+  "as-any-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/as-any.bad.tsx",
+   "expected": [
+    { "id": "as-any-cast", "engine": "ast", "line": 2 },
+    { "id": "as-any-cast", "engine": "ast", "line": 3 },
+    { "id": "as-any-cast", "engine": "ast", "line": 4 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 5 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 6 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 7 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 8 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 9 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 10 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 11 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 12 },
+    { "id": "array-any-generic", "engine": "ast", "line": 13 },
+    { "id": "promise-any-generic", "engine": "ast", "line": 14 },
+    { "id": "record-string-any-generic", "engine": "ast", "line": 15 },
+    { "id": "as-any-cast", "engine": "ast", "line": 16 }
+   ]
+  },
+  "as-any-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/as-any.good.ts",
+   "expected": []
+  },
+  "as-any-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/as-any.good.tsx",
+   "expected": []
+  },
+  "ts-suppress-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/ts-suppress.bad.ts",
+   "expected": [
+    { "id": "ts-suppress-added", "engine": "ast", "line": 1 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 3 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 5 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 7 }
+   ]
+  },
+  "ts-suppress-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/ts-suppress.bad.tsx",
+   "expected": [
+    { "id": "ts-suppress-added", "engine": "ast", "line": 1 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 3 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 5 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 7 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 8 }
+   ]
+  },
+  "ts-suppress-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/ts-suppress.good.ts",
+   "expected": []
+  },
+  "ts-suppress-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/ts-suppress.good.tsx",
+   "expected": []
+  },
+  "no-stubs-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/no-stubs.bad.ts",
+   "expected": [
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 1 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 2 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 3 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 5 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 8 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 11 }
+   ]
+  },
+  "no-stubs-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/no-stubs.bad.tsx",
+   "expected": [
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 1 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 2 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 3 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 5 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 8 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 11 }
+   ]
+  },
+  "no-stubs-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/no-stubs.good.ts",
+   "expected": []
+  },
+  "no-stubs-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/no-stubs.good.tsx",
+   "expected": []
+  },
+  "eval-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/eval.bad.ts",
+   "expected": [
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 2 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 3 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 4 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 5 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 6 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 7 }
+   ]
+  },
+  "eval-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/eval.bad.tsx",
+   "expected": [
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 2 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 3 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 4 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 5 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 6 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 7 }
+   ]
+  },
+  "eval-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/eval.good.ts",
+   "expected": []
+  },
+  "eval-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/eval.good.tsx",
+   "expected": []
+  },
+  "non-null-assertions-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/non-null-assertions.bad.ts",
+   "expected": [
+    { "id": "non-null-assertion", "engine": "ast", "line": 1 },
+    { "id": "non-null-assertion", "engine": "ast", "line": 2 },
+    { "id": "non-null-assertion", "engine": "ast", "line": 3 }
+   ]
+  },
+  "non-null-assertions-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/non-null-assertions.bad.tsx",
+   "expected": [
+    { "id": "non-null-assertion", "engine": "ast", "line": 1 },
+    { "id": "non-null-assertion", "engine": "ast", "line": 2 },
+    { "id": "non-null-assertion", "engine": "ast", "line": 3 }
+   ]
+  },
+  "non-null-assertions-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/non-null-assertions.good.ts",
+   "expected": []
+  },
+  "non-null-assertions-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/non-null-assertions.good.tsx",
+   "expected": []
+  },
+  "swallowed-errors-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/swallowed-errors.bad.ts",
+   "expected": [
+    { "id": "empty-catch-block-ts", "engine": "ast", "line": 2 },
+    { "id": "empty-catch-block-ts", "engine": "ast", "line": 3 },
+    { "id": "empty-catch-block-ts", "engine": "ast", "line": 6 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 11 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 14 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 15 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 16 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 17 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 18 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 21 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 26 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 27 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 28 }
+   ]
+  },
+  "swallowed-errors-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/swallowed-errors.bad.tsx",
+   "expected": [
+    { "id": "empty-catch-block-tsx", "engine": "ast", "line": 2 },
+    { "id": "empty-catch-block-tsx", "engine": "ast", "line": 3 },
+    { "id": "empty-catch-block-tsx", "engine": "ast", "line": 6 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 11 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 14 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 15 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 16 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 17 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 18 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 21 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 26 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 27 },
+    { "id": "caught-error-only-logged", "engine": "ast", "line": 28 }
+   ]
+  },
+  "swallowed-errors-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/swallowed-errors.good.ts",
+   "expected": []
+  },
+  "swallowed-errors-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/swallowed-errors.good.tsx",
+   "expected": []
+  },
+  "no-console-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/no-console.bad.ts",
+   "expected": [
+    { "id": "console-call", "engine": "ast", "line": 1 },
+    { "id": "console-call", "engine": "ast", "line": 2 },
+    { "id": "console-call", "engine": "ast", "line": 3 },
+    { "id": "console-call", "engine": "ast", "line": 4 }
+   ]
+  },
+  "no-console-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/no-console.bad.tsx",
+   "expected": [
+    { "id": "console-call", "engine": "ast", "line": 1 },
+    { "id": "console-call", "engine": "ast", "line": 2 },
+    { "id": "console-call", "engine": "ast", "line": 3 },
+    { "id": "console-call", "engine": "ast", "line": 4 }
+   ]
+  },
+  "no-console-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/no-console.good.ts",
+   "expected": []
+  },
+  "no-console-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/no-console.good.tsx",
+   "expected": []
+  },
+  "unawaited-work-bad-ts": {
+   "file": "rules/baseline/fixtures/src/habits/unawaited-work.bad.ts",
+   "expected": [
+    { "id": "for-each-async", "engine": "ast", "line": 1 },
+    { "id": "for-each-async", "engine": "ast", "line": 4 }
+   ]
+  },
+  "unawaited-work-bad-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/unawaited-work.bad.tsx",
+   "expected": [
+    { "id": "for-each-async", "engine": "ast", "line": 1 },
+    { "id": "for-each-async", "engine": "ast", "line": 4 }
+   ]
+  },
+  "unawaited-work-good-ts": {
+   "file": "rules/baseline/fixtures/src/habits/unawaited-work.good.ts",
+   "expected": []
+  },
+  "unawaited-work-good-tsx": {
+   "file": "rules/baseline/fixtures/src/habits/unawaited-work.good.tsx",
+   "expected": []
+  },
+  "bad-astro": {
+   "file": "rules/baseline/fixtures/src/habits/bad.astro",
+   "expected": [
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 3 },
+    { "id": "empty-catch-block-ts", "engine": "ast", "line": 4 },
+    { "id": "ts-suppress-added", "engine": "ast", "line": 5 },
+    { "id": "as-any-cast", "engine": "ast", "line": 9 },
+    { "id": "explicit-any-annotation", "engine": "ast", "line": 12 },
+    { "id": "non-null-assertion", "engine": "ast", "line": 12 },
+    { "id": "no-stubs-placeholder", "engine": "ast", "line": 16 },
+    { "id": "console-call", "engine": "ast", "line": 17 },
+    { "id": "promise-error-swallowed", "engine": "ast", "line": 18 },
+    { "id": "eval-dynamic-code", "engine": "ast", "line": 19 },
+    { "id": "for-each-async", "engine": "ast", "line": 20 }
+   ]
+  },
+  "good-astro": {
+   "file": "rules/baseline/fixtures/src/habits/good.astro",
+   "expected": []
+  },
+  "left-alone-good-test-ts": {
+   "file": "rules/baseline/fixtures/src/habits/left-alone.good.test.ts",
+   "expected": []
+  }
+ },
+ "rules": {
+  "as-any-cast": {
+   "positive": "as-any-bad-ts",
+   "negative": "as-any-good-ts"
+  },
+  "explicit-any-annotation": {
+   "positive": "as-any-bad-ts",
+   "negative": "as-any-good-ts"
+  },
+  "array-any-generic": {
+   "positive": "as-any-bad-ts",
+   "negative": "as-any-good-ts"
+  },
+  "promise-any-generic": {
+   "positive": "as-any-bad-ts",
+   "negative": "as-any-good-ts"
+  },
+  "record-string-any-generic": {
+   "positive": "as-any-bad-ts",
+   "negative": "as-any-good-ts"
+  },
+  "ts-suppress-added": {
+   "positive": "ts-suppress-bad-ts",
+   "negative": "ts-suppress-good-ts"
+  },
+  "no-stubs-placeholder": {
+   "positive": "no-stubs-bad-ts",
+   "negative": "no-stubs-good-ts"
+  },
+  "eval-dynamic-code": {
+   "positive": "eval-bad-ts",
+   "negative": "eval-good-ts"
+  },
+  "non-null-assertion": {
+   "positive": "non-null-assertions-bad-ts",
+   "negative": "non-null-assertions-good-ts"
+  },
+  "empty-catch-block-ts": {
+   "positive": "swallowed-errors-bad-ts",
+   "negative": "swallowed-errors-good-ts"
+  },
+  "promise-error-swallowed": {
+   "positive": "swallowed-errors-bad-ts",
+   "negative": "swallowed-errors-good-ts"
+  },
+  "caught-error-only-logged": {
+   "positive": "swallowed-errors-bad-ts",
+   "negative": "swallowed-errors-good-ts"
+  },
+  "empty-catch-block-tsx": {
+   "positive": "swallowed-errors-bad-tsx",
+   "negative": "swallowed-errors-good-tsx"
+  },
+  "console-call": {
+   "positive": "no-console-bad-ts",
+   "negative": "no-console-good-ts"
+  },
+  "for-each-async": {
+   "positive": "unawaited-work-bad-ts",
+   "negative": "unawaited-work-good-ts"
+  }
+ }
+}

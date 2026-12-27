@@ -235,6 +235,7 @@ mod tests {
             },
             ux_ast_severity: Default::default(),
             ux_ast_all: Default::default(),
+            source_views: vec![],
         };
         let det = detect(&config, &serde_json::json!({}));
         assert!(!det.available);

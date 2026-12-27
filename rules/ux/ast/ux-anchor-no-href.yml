@@ -3,6 +3,8 @@ language: tsx
 severity: error
 message: <a onClick> without href — not a real link, not keyboard-focusable
 note: '{"severity":"high","category":"convention","resolution":"Use a <button> for actions, or give the <a> a real href. An anchor with only onClick is invisible to keyboard and screen readers (ANTI-SLOP UX §11)."}'
+files:
+  - '**/*.tsx'
 rule:
   any:
     - all:
