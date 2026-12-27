@@ -550,26 +550,6 @@ mod tests {
         assert_eq!(RuleFiles::read(&empty), None);
     }
 
-    #[test]
-    fn a_copy_of_a_rule_is_the_same_rule_and_another_rule_with_its_id_is_an_error() {
-        let read = |first: &str, second: &str| {
-            let (_keep, mut directories) = rules(&[("a.yml", first)]);
-            let (_keep, more) = rules(&[("b.yml", second), ("c.yml", "id: c\n")]);
-            directories.extend(more);
-            RuleFiles::read(&directories).unwrap().without_copies()
-        };
-        let copied = read("id: a # x\nrule: 1\n", "id: a # x\nrule: 1\n").unwrap();
-        assert!(copied.has_copies());
-        assert_eq!(copied.files().len(), 2);
-        let error = read("id: 'a'\nrule: 1\n", "id: a\nrule: 2\n").unwrap_err();
-        for part in ["Duplicate rule id \"a\"", "a.yml", "b.yml", "astDisable"] {
-            assert!(error.contains(part), "{error}");
-        }
-        // Without an ID ast-grep uses the file name, which it can judge itself.
-        let unnamed = read("rule: 1\n", "rule: 1\n").unwrap();
-        assert!(!unnamed.has_copies());
-    }
-
     /// A rule could be broken, repaired while ast-grep loads it, and broken again.
     #[cfg(unix)]
     #[test]

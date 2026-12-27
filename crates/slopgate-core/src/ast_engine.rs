@@ -100,24 +100,13 @@ fn find_ast_grep(repo_root: &Path, path_env: Option<&OsStr>) -> Option<AstGrep> 
                 "ast-grep"
             })
         })
-        .find(|path| is_executable(path))
+        // Asking it for its version would cost as much as loading twenty rules, and the scan
+        // itself fails when the program does not run.
+        .find(|path| path.is_file())
         .map(|path| AstGrep {
             path,
             source: "path",
         })
-}
-
-/// Whether a search in PATH would take this file. Asking it for its version would cost as
-/// much as loading twenty rules, and the scan itself fails when the program does not run.
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let may_run = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
-    #[cfg(not(unix))]
-    let may_run = true;
-    metadata.is_file() && may_run
 }
 
 /// What an ast-grep executable answers when asked for its version. `None` if it does not run.

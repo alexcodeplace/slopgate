@@ -19,6 +19,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("SLOPGATE_TEST_BINARY", REPOSITORY / "target/debug/slopgate-rs")).resolve()
@@ -548,10 +549,11 @@ class GateAcceptance(unittest.TestCase):
             self.assertIn(part, error)
 
     def test_a_configuration_that_checks_nothing_is_incomplete(self) -> None:
-        self.write(".slopgate/config.toml", 'roots = ["src"]\nexts = []\nastEnabled = false\n')
-        self.git("add", ".")
-        for args in (("--file", "src/source.data"), ("--staged",), ("scan", "--scope", "repo")):
-            self.assertIn("no rule and no checker", self.gate(*args, expected=2).stderr)
+        for disabled in ("", "[checkers]\ntsc = false\n"):
+            self.config(disabled)
+            self.git("add", ".")
+            for args in (("--file", "src/source.data"), ("--staged",), ("scan", "--scope", "repo")):
+                self.assertIn("no rule and no checker", self.gate(*args, expected=2).stderr)
         self.write(".slopgate/empty.json", '{"project": []}')
         self.config('rules = ["./empty.json"]\n')
         self.assertIn("contains no rule", self.gate("--file", "src/source.data", expected=2).stderr)
@@ -564,6 +566,22 @@ class GateAcceptance(unittest.TestCase):
             self.gate(*args, expected=2)
         (self.root / ".slopgate/rules").mkdir()
         self.gate("--file", "src/source.data", expected=0)
+        # An installation that lost its rules has nothing else to load.
+        (self.base / "engine/rules/baseline/ast").mkdir(parents=True)
+        with mock.patch.dict(os.environ, SLOPGATE_ENGINE_ROOT=str(self.base / "engine")):
+            self.assertIn("loaded no rule", self.gate("--file", "src/source.data", expected=2).stderr)
+
+    def test_a_finding_accepted_from_a_text_rule_stays_accepted_once(self) -> None:
+        self.require_ast_grep()
+        self.config('baseline = ["as-any"]\n')
+        self.write("src/a.ts", "const a = b as any;\n")
+        self.gate("baseline", expected=0)
+        self.config('baseline = ["as-any"]\n', native_ast=True)
+        for _ in range(2):
+            self.scan(0)
+            self.gate("baseline", "--prune", expected=0)
+        self.write("src/a.ts", "const a = b as any;\nconst a = b as any;\n")
+        self.assertEqual([v["line"] for v in self.scan(1)["violations"]], [2])
 
     def test_structural_packs_read_code_and_not_prose_in_every_kind_of_file(self) -> None:
         self.require_ast_grep()
@@ -572,14 +590,15 @@ class GateAcceptance(unittest.TestCase):
         code = "const a = b as any;\nconsole.log(a);\n"
         for name in ("a.ts", "a.tsx", "a.mts", "a.cts"):
             self.write(f"src/{name}", prose + code)
-        self.write("src/a.astro", f"---\n{prose}{code}---\n<p>b as any, eval(code)</p>\n<script>\n// @ts-ignore\neval(x);\n</script>\n")
+        self.write("src/a.astro", f"---\n{prose}{code}---\n<p>b as any, eval(code) {{c as any}}</p>\n<script>\n// @ts-ignore\neval(x);\n</script>\n")
         self.write("src/a.test.ts", code)
-        found = {(finding["file"], finding["id"], finding["line"]) for finding in self.scan(1, tier="fast")["violations"]}
+        findings = self.scan(1, tier="fast")["violations"]
+        found = {(finding["file"], finding["id"], finding["line"]) for finding in findings}
         expected = {(f"src/{name}", rule, line) for name in ("a.ts", "a.tsx", "a.mts", "a.cts") for rule, line in (("as-any-cast", 2), ("console-call", 3))}
-        expected |= {("src/a.astro", rule, line) for rule, line in (("as-any-cast", 3), ("console-call", 4), ("ts-suppress-added", 8), ("eval-dynamic-code", 9))}
+        expected |= {("src/a.astro", rule, line) for rule, line in (("as-any-cast", 3), ("console-call", 4), ("as-any-cast", 6), ("ts-suppress-added", 8), ("eval-dynamic-code", 9))}
         self.assertEqual(found, expected)
-        result = self.gate("--file", "src/a.astro", expected=1)
-        self.assertIn("const a = b as any;", result.stdout + result.stderr)
+        markup = "<p>b as any, eval(code) {c as any}</p>"
+        self.assertEqual([(v["text"], v["fullLine"]) for v in findings if (v["file"], v["line"]) == ("src/a.astro", 6)], [(markup, markup)])
 
     def test_broken_structural_rule_fails_every_scan_it_can_affect(self) -> None:
         self.require_ast_grep()

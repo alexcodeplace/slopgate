@@ -389,29 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_accepted_from_a_text_rule_stays_accepted() {
-        let finding = |engine: &str, line: &str| {
-            violation_from_json(&serde_json::json!({
-                "engine": engine, "id": "as-any-cast", "file": "src/a.ts",
-                "text": line, "fullLine": line
-            }))
-        };
-        let accepted = finding("regex", "a as any");
-        let entry = BaselineEntry {
-            count: 1,
-            rule_id: "as-any-cast".into(),
-            file: "src/a.ts".into(),
-        };
-        let entries = HashMap::from([(fingerprint_violation(&accepted, None), entry)]);
-        let found = [finding("ast", "a as any"), finding("ast", "a as any")];
-        let result = filter_new(&found, &entries, &HashMap::new());
-        // Accepted once is accepted once.
-        assert_eq!((result.baselined_count, result.fresh.len()), (1, 1));
-        let other = filter_new(&[finding("ast", "b as any")], &entries, &HashMap::new());
-        assert_eq!(other.fresh.len(), 1);
-    }
-
-    #[test]
     fn filter_new_rename_redirect() {
         let v_at_new_path = violation_from_json(&serde_json::json!({
             "engine": "regex",

@@ -26,20 +26,23 @@ Known false alarms, accepted because the pack is a choice: an error that a comma
 
 ## Performance
 
-The numbers belong to an earlier state with four more rules and the parallel text scan. The state recorded here has not been measured; CI enforces the budgets. A public repository of 4,251 TypeScript and Astro files with the packs `no-stubs`, `ts-suppress`, `as-any`, `markers`, `eval-ban` and `debug`, in a container with 6 CPUs on a shared Linux server, 30 rounds in turns (15 for the repository). Each cell is the minimum and the median. Only the new version reads the Astro files.
+Medians of 7 rounds in turns, with ast-grep 0.45.3 on a shared Linux x64 server that was busy with other work, so single rounds vary by a factor of two. Memory is the peak of all processes together. "Before" has the packs `no-stubs`, `ts-suppress`, `as-any`, `eval-ban`, `markers` and `debug`; "after" has the first five and the four new ones.
 
-| | before | after |
-|---|---|---|
-| one file of 960 lines | 22 / 36 ms | 17 / 30 ms |
-| two staged files, fast tier | 45 / 108 ms | 42 / 100 ms |
-| repository, fast tier | 1151 / 1839 ms | 1078 / 1513 ms |
-| peak memory of one process, repository | 17 MB | 29 MB |
+| | hono, 268 files | | excalidraw, 808 files | | astro, 4,256 files | |
+|---|---|---|---|---|---|---|
+| | before | after | before | after | before | after |
+| one file, `--file` | 58 ms | 63 ms | 61 ms | 68 ms | 54 ms | 66 ms |
+| two staged files | 113 ms | 131 ms | 858 ms | 894 ms | 498 ms | 539 ms |
+| repository | 320 ms | 397 ms | 764 ms | 745 ms | 1293 ms | 1204 ms |
+| peak memory, repository | 17 MB | 23 MB | 18 MB | 26 MB | 10 MB | 47 MB |
 
-Without the parallel scan the text stage takes 51 instead of 22 ms on a project of 808 files, in a scan of about 0.9 s; before this change it took 78 ms. On 128 files of 1 MiB the whole scan takes 3.9 instead of 2.0 s, and 20 instead of 59 MB. Parsing and matching in ast-grep is most of a repository scan.
+Only the new version reads the `.astro` files.
+
+An earlier state without the parallel scan took 3.9 instead of 2.0 s on 128 files of 1 MiB, and 20 instead of 59 MB; this was not measured again. Parsing and matching in ast-grep is most of a repository scan.
 
 ## Verification
 
-Each rule has positive and negative fixtures with exact lines in `.ts` and `.tsx`, and the Astro view in `.astro`; the self-test compares the complete result. A test holds the two rules of a policy equal. Unit tests cover the view with 20,000 generated files whose lines must keep their numbers, the shared ID, the copies, the accepted findings and the empty configuration. Acceptance tests run the executable for the empty configuration, the missing and the empty folder, the copies and all five file types. The golden output of the canary file changed: `eval` in a comment and in a string is no longer reported, one `console` call is. The findings on the public repository were sampled by hand for each rule. The earlier state passed the formatting, lint, workspace, acceptance, package and benchmark checks on Linux x64. The state recorded here has to pass all required CI checks before it is merged.
+Each rule has positive and negative fixtures with exact lines in `.ts` and `.tsx`, and the Astro view in `.astro`; the self-test compares the complete result. A test holds the two rules of a policy equal. Unit tests cover the view with 20,000 generated files whose lines must keep their numbers, and the shared ID. Acceptance tests run the executable for a configuration that checks nothing, a missing and an empty folder, an installation without rules, the copies, the accepted findings and all five file types. The golden output of the canary file changed: `eval` in a comment and in a string is no longer reported, one `console` call is. The findings on the public repository were sampled by hand for each rule. The formatting, lint, architecture, workspace, acceptance, package and benchmark checks pass on Linux x64. Each promise named here was broken once on purpose, and a test failed. Of 118 planted mistakes the packs find 53, before 28; of 96 correct look-alikes they flag 3, before 24. Most of the other mistakes need types. macOS, Windows and arm64 have not been run; the required CI checks have to pass before the merge.
 
 ## Review authorization
 

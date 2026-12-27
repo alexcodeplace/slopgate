@@ -107,7 +107,7 @@
       ],
       "tests": [
         "crates/slopgate-core/src/regex_engine.rs#regex_compat_matches_js_oracle",
-        "crates/slopgate-core/src/config.rs#text_rules_leave_files_to_the_structural_rules_of_their_pack"
+        "tests/acceptance/test_universal.py#test_structural_packs_read_code_and_not_prose_in_every_kind_of_file"
       ]
     },
     "SG-TEST-001": {

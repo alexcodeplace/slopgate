@@ -712,41 +712,11 @@ mod tests {
     }
 
     #[test]
-    fn text_rules_leave_files_to_the_structural_rules_of_their_pack() {
-        let pack = "baseline = [\"as-any\"]\n";
-        let both = resolve_config_str(pack).unwrap();
-        assert!(both.ast_rule_dirs.iter().any(|dir| dir.ends_with("as-any")));
-        let text_only = resolve_config_str(&format!("astEnabled = false\n{pack}")).unwrap();
-        assert_eq!(both.patterns.len(), text_only.patterns.len());
-        for (rule, alone) in both.patterns.iter().zip(&text_only.patterns) {
-            let excluded = |rule: &Pattern| {
-                let globs = rule.exclude_globs.clone().unwrap_or_default();
-                crate::glob::path_matches_globs("src/a.ts", &globs)
-            };
-            assert!(excluded(rule), "{}", rule.id);
-            assert!(!excluded(alone), "{}", rule.id);
-        }
-    }
-
-    #[test]
     fn a_structural_pack_without_the_structural_engine_errors() {
         let pack = "baseline = [\"no-console\"]\n";
         assert!(resolve_config_str(pack).is_ok());
         let error = resolve_config_str(&format!("astEnabled = false\n{pack}")).unwrap_err();
         assert!(error.contains("only structural rules"), "{error}");
-    }
-
-    #[test]
-    fn a_project_rule_pack_without_a_rule_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        write_temp_file(&dir.path().join("rules.json"), r#"{"project": []}"#);
-        write_temp_file(
-            &dir.path().join("config.toml"),
-            "rules = [\"./rules.json\"]\n",
-        );
-        let path = dir.path().join("config.toml");
-        let error = resolve_config(&path.to_string_lossy()).unwrap_err();
-        assert!(error.contains("contains no rule"), "{error}");
     }
 
     #[test]
@@ -906,6 +876,8 @@ ruleOverrides = ["raw-hex-color"]"#,
             .collect();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].resolution, r_project);
+        // A structural rule with this ID is replaced as well.
+        assert!(cfg.ast_disable.contains("raw-hex-color"));
     }
 
     fn sorted_id_sev(v: &Value) -> Vec<String> {

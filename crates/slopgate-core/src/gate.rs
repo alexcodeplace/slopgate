@@ -857,30 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_without_any_check_is_incomplete() {
-        let dir = TempDir::new().unwrap();
-        fs::create_dir_all(dir.path().join("src")).unwrap();
-        fs::write(dir.path().join("src/a.x"), "text\n").unwrap();
-        let empty = test_config(dir.path(), "astEnabled = false\n");
-        assert!(!asks_for_a_check(&empty));
-        let result = collect_violations(Mode::File, &empty, Tier::Fast, Some("src/a.x"), &[]);
-        assert!(result.errors[0].contains("no rule and no checker"));
-
-        let mut rule = empty.clone();
-        rule.patterns = crate::rules::packs::baseline_packs()["markers"].clone();
-        let mut structural = empty.clone();
-        structural.ast_enabled = true;
-        let mut checker = empty.clone();
-        checker.checkers.insert("tool".into(), Value::Bool(true));
-        for config in [rule, structural, checker] {
-            assert!(asks_for_a_check(&config));
-        }
-        let mut disabled = empty;
-        disabled.checkers.insert("tool".into(), Value::Bool(false));
-        assert!(!asks_for_a_check(&disabled));
-    }
-
-    #[test]
     fn stage_progress_line_has_stable_machine_format() {
         assert_eq!(
             crate::checkers::shared::stage_progress_line(
