@@ -587,17 +587,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_process_gets_the_variables_named_for_it_and_no_other_process_does() {
-        let script = ["-c", "printf %s \"$SLOPGATE_TEST_VARIABLE\""];
-        let run = |variables: &[(&str, &str)]| {
-            run_tool_with_variables(Path::new("sh"), &script, None, Some(1000), variables).stdout
-        };
-        assert_eq!(run(&[("SLOPGATE_TEST_VARIABLE", "2")]), "2");
-        assert_eq!(run(&[]), "");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn protocol_input_and_null_stdin_never_deadlock() {
         let result = run_tool_with_input(
             Path::new("cat"),

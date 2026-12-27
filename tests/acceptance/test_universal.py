@@ -711,12 +711,33 @@ sys.exit(1 if found else 0)
         self.git("commit", "--quiet", "-m", "base")
         self.write("src/a.ts", "export const a = 1;\n")
         self.git("add", "src/a.ts")
-        for version, expected in (("1.75.0", 2), ("1.76.0", 0)):
+        for version, expected in (("1.9.0", 2), ("1.75.0", 2), ("unknown", 2), ("1.76.0", 0), ("2.0.0-beta.1", 0)):
             self.stand_in_oxlint(types=True, version=version)
             for args in (("--file", "src/a.ts"), ("--staged",), ("scan", "--scope", "repo")):
                 with self.subTest(version=version, args=args):
                     result = self.gate(*args, expected=expected)
                     self.assertEqual("needs oxlint 1.76" in result.stderr, expected == 2)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
+    def test_an_oxlint_report_that_does_not_answer_the_question_is_incomplete(self) -> None:
+        self.stand_in_oxlint(types=True)
+        self.config(self.OXLINT_RULES)
+        self.write("src/a.ts", "export const a = 1;\n")
+        finding = {"message": "No.", "code": "typescript(no-explicit-any)", "severity": "error", "filename": "src/a.ts", "labels": [{"span": {"line": 1}}]}
+        report = {"diagnostics": [finding, finding], "number_of_files": 1, "number_of_rules": 3}
+        for change, status, said in (
+            ({}, 1, ""),
+            ({}, 2, "unexpected exit"),
+            ({"number_of_files": 0}, 1, "of 1 files"),
+            ({"diagnostics": [{**finding, "code": "eslint(no-eval)"}]}, 1, "cannot check src/a.ts:1"),
+            ({"diagnostics": [{**finding, "filename": "src/b.ts"}]}, 1, "which it was not given"),
+        ):
+            with self.subTest(change=change, status=status):
+                self.write("node_modules/.bin/oxlint", f"#!{sys.executable}\nprint({json.dumps({**report, **change})!r})\nraise SystemExit({status})\n")
+                result = self.scan(2 if said else 1)
+                self.assertIn(said, " ".join(result["errors"]))
+                # A rule is reported once for a line.
+                self.assertTrue(said or len(result["violations"]) == 1, result["violations"])
 
     @unittest.skipIf(os.name == "nt", "the stand-in is a POSIX executable")
     def test_a_comment_that_switches_oxlint_off_is_a_finding(self) -> None:
@@ -796,7 +817,10 @@ sys.exit(1 if found else 0)
         self.assertIn("cannot check src/broken.ts:1", self.gate("--file", "src/broken.ts", expected=2, timeout=60).stderr)
         partly = self.scan(2, timeout=60)
         self.assertIn("cannot check src/broken.ts:1", " ".join(partly["errors"]))
-        self.assertIn((6, "oxlint/typescript/prefer-nullish-coalescing"), [(v["line"], v["id"]) for v in partly["violations"] if v["file"] == "src/a.ts"])
+        # What was found stays, also what oxlint would have taken over.
+        kept = [(v["line"], v["id"]) for v in partly["violations"] if v["file"] == "src/a.ts"]
+        for expected in ((5, "explicit-any-annotation"), (6, "oxlint/typescript/prefer-nullish-coalescing")):
+            self.assertIn(expected, kept)
         (self.root / "src/broken.ts").unlink()
         self.config('[checkers.oxlint.rules]\n"typescript/no-such-rule" = "error"\n')
         self.assertIn("no-such-rule", self.gate("--file", "src/a.ts", expected=2, timeout=60).stderr)

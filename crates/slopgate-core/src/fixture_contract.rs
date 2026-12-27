@@ -90,7 +90,7 @@ pub fn verify(
     let checkers: Vec<Checker> = checkers
         .iter()
         .map(|checker| Checker {
-            selected: false,
+            fast: false,
             ..*checker
         })
         .collect();

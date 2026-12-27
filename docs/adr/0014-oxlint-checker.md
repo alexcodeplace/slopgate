@@ -10,7 +10,7 @@ The rules stand in `[checkers.oxlint.rules]` and are passed on as they are. oxli
 
 **Three scopes.** An edit is read alone and without types, for the reason in the section on performance; the result says how many rules wait. A commit reads its own files with types: oxlint-tsgolint loads the project they belong to, so their types are right. A scan of the repository in the commit tier reads every JavaScript and TypeScript file below the roots that `exts` admits, with types.
 
-A commit check of the staged files cannot see one thing: an unchanged file that a changed type breaks. Only the repository scan does, so it has to run in CI. SG-ARCH-003 did not allow the narrower check and is changed for it. The cost decided: on a project of 808 files two staged files take 0.42 s and 136 MB in oxlint with types, the whole project 3.2 s, 10.9 s of processor time and about 600 MB. Because types come from the working tree, a commit check says how many unstaged paths exist, like any check that reads the project.
+A commit check of the staged files cannot see one thing: an unchanged file that a changed type breaks. Only the repository scan does, so it has to run in CI. SG-ARCH-003 did not allow the narrower check and is changed for it. The cost decided: on a project of 808 files two staged files take 0.5 s and 88 MB in oxlint with types, the whole project 3.1 s, 7.2 s of processor time and 595 MB. Because types come from the working tree, a commit check says how many unstaged paths exist, like any check that reads the project.
 
 **Comments do not switch it off.** `eslint-disable` is ignored through oxlint's option `respectEslintDisableDirectives`. `oxlint-disable` has no such option, so the comment itself is the finding `oxlint/disable-comment`, in every file oxlint reads. An exception belongs in the reviewed suppressions.
 
@@ -26,23 +26,24 @@ Nothing changes for a project that does not name the checker. In a project that 
 
 ## Performance
 
-Measured by a reviewer on a project of 808 files, on a shared Linux server, medians of 11 rounds, memory of all processes together. The first three rows are oxlint alone, called directly. The last three are slopgate in an earlier state of this change.
+Medians of 7 rounds in turns, with oxlint 1.99.0 and oxlint-tsgolint 7.1.2000, on a shared Linux x64 server that was busy with other work, so single rounds vary by a factor of two. Memory is the peak of all processes together. "oxlint" is oxlint alone with the same rules.
 
-| | time | memory |
-|---|---|---|
-| oxlint, one file without types | 174 ms | |
-| oxlint, one file with types | 439 ms | |
-| oxlint, two files with types | 0.42 s | 136 MB |
-| slopgate, one file, packs only | 89 ms | 6 MB |
-| slopgate, one file, packs and oxlint | 190 ms | 38 MB |
-| slopgate, the project with types | 3.2 to 3.9 s | about 600 MB |
+| | hono, 268 files | | excalidraw, 808 files | | astro, 4,256 files | |
+|---|---|---|---|---|---|---|
+| | slopgate | oxlint | slopgate | oxlint | slopgate | oxlint |
+| one file, without types | 208 ms | 385 ms | 282 ms | 250 ms | 230 ms | 309 ms |
+| one file, with types | | 420 ms | | 475 ms | | 747 ms |
+| two staged files, with types | 635 ms | 633 ms | 1351 ms | 505 ms | 1333 ms | 819 ms |
+| the same without the checker | 131 ms | | 894 ms | | 539 ms | |
+| repository, with types | 1.1 s | 0.9 s | 4.2 s | 3.1 s | 8.1 s | 6.9 s |
+| peak memory, repository | 185 MB | 196 MB | 541 MB | 595 MB | 821 MB | 847 MB |
 
-On a smaller project of 360 files one file with types took 834 ms and without types 127 ms. A save should not take more than a quarter of a second longer, so types wait for the commit. With `GOMAXPROCS=2` the whole project took 4.7 s, 8.5 instead of 10.9 s of processor time and 37 instead of 93 threads, with the same memory. The state recorded here has not been measured as a whole. No scan without the checker starts another process.
+An edit may take a quarter of a second longer than oxlint alone, not more; it takes 32 ms longer at most. Types would cost an edit up to 0.4 s more, so they wait for the commit. No scan without the checker starts another process.
 
 ## Verification
 
-The parser fixture is a report of oxlint 1.99.0. Unit tests cover the reading and refusing of reports, the versions, the comments, the configuration that is passed on, the split of long file lists and which structural findings give way. Acceptance tests run the executable with a stand-in that keeps oxlint's contract: the missing and the old tool, the files, types and threads of an edit, a commit and a project, missing types, comments and duplicates. One acceptance test uses the real oxlint and oxlint-tsgolint. `scripts/provision-test-tools.mjs` installs both at pinned versions, so this test runs in the hosted CI on Linux and macOS. The state recorded here has to pass all required CI checks before it is merged.
+The parser fixture is a report of oxlint 1.99.0. Unit tests cover the reading and refusing of reports, the versions, the comments, the configuration that is passed on, the split of long file lists and which structural findings give way. Acceptance tests run the executable with a stand-in that keeps oxlint's contract: the missing and the old tool, the files, types and threads of an edit, a commit and a project, missing types, comments and duplicates. One acceptance test uses the real oxlint and oxlint-tsgolint. The formatting, lint, architecture, workspace, acceptance, package and benchmark checks pass on Linux x64. oxlint 1.70 and 1.75 were tried and are refused; 1.76 and 1.99.0 report every planted mistake. Of 118 planted mistakes an edit finds 55 and a commit 106; of 96 correct look-alikes they flag 3 and 8. macOS, Windows and arm64 have not been run. `scripts/provision-test-tools.mjs` installs both at pinned versions, so this test runs in the hosted CI on Linux and macOS. The required CI checks have to pass before the merge.
 
 ## Review authorization
 
-A maintainer asked on 2026-12-27 for oxlint support, fast and light first and then without false alarms, and decided on 2026-12-27 that a commit checks its own files and the gate the whole project. Protected files changed: `docs/specs/universal-gate-v1.md` (SG-ARCH-003, SG-PERF-001), `docs/architecture/traceability.json`, `scripts/provision-test-tools.mjs`, `rules/baseline/fixtures/checker-outputs/oxlint.json` and its expected result, and `tests/acceptance/test_universal.py`. The repository owner has to confirm these before the merge; nothing here claims that this has happened. ADR 0004 covers review and merge after required CI passes. No workflow, hosting setting, baseline or suppression of the repository is changed.
+A maintainer asked on 2026-12-27 for oxlint support, fast and light first and then without false alarms, and decided on 2026-12-27 that a commit checks its own files and the gate the whole project. Protected files changed: `docs/specs/universal-gate-v1.md` (SG-ARCH-003, SG-PERF-001), `docs/architecture/traceability.json`, `scripts/provision-test-tools.mjs`, `rules/baseline/fixtures/checker-outputs/oxlint.json` and its expected result, and `tests/acceptance/test_universal.py`. The repository owner has to confirm the protected files before the merge; nothing here claims that this has happened. ADR 0004 covers review and merge after required CI passes. No workflow, hosting setting, baseline or suppression of the repository is changed.

@@ -1,5 +1,4 @@
 //! Deterministic, fallible, language-neutral source discovery (SG-SCOPE-001).
-use crate::config::ResolvedConfig;
 use crate::process::{run_tool, run_tool_bytes};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -13,18 +12,6 @@ pub struct EnumerateCtx {
     /// Empty means all extensions. Discovery is not a claim of parser coverage.
     pub exts: HashSet<String>,
     pub skip_dirs: HashSet<String>,
-}
-
-impl From<&ResolvedConfig> for EnumerateCtx {
-    fn from(config: &ResolvedConfig) -> Self {
-        Self {
-            repo_root: PathBuf::from(&config.repo_root),
-            roots: config.roots.iter().map(PathBuf::from).collect(),
-            roots_rel: config.roots_rel.clone(),
-            exts: config.exts.clone(),
-            skip_dirs: config.skip_dirs.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

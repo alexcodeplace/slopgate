@@ -13,12 +13,12 @@ use crate::checkers::typos;
 pub use slopgate_core::checkers::index::*;
 
 /// Built-in checkers, in execution order (mirrors `src/checkers/index.mjs`). They run in the
-/// commit tier; those marked `selected` also run in the fast tier.
+/// commit tier; those marked `fast` also run in the fast tier.
 pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "cargo-check",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: crate::checkers::cargo_check::detect,
         run: crate::checkers::cargo_check::run,
         keep_shared: None,
@@ -26,7 +26,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "tsc",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: tsc::detect,
         run: tsc::run,
         keep_shared: None,
@@ -34,15 +34,15 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "knip",
         scope: CheckerScope::Repository,
-        selected: false,
+        fast: false,
         detect: knip::detect,
         run: knip::run,
         keep_shared: None,
     },
     Checker {
         id: "oxlint",
-        scope: CheckerScope::Project,
-        selected: true,
+        scope: CheckerScope::Files,
+        fast: true,
         detect: oxlint::detect,
         run: oxlint::run,
         keep_shared: Some(oxlint::keep_shared),
@@ -50,7 +50,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "jscpd",
         scope: CheckerScope::Repository,
-        selected: false,
+        fast: false,
         detect: jscpd::detect,
         run: jscpd::run,
         keep_shared: None,
@@ -58,7 +58,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "depcruise",
         scope: CheckerScope::Repository,
-        selected: false,
+        fast: false,
         detect: depcruise::detect,
         run: depcruise::run,
         keep_shared: None,
@@ -66,7 +66,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "leakscan",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: leakscan::detect,
         run: leakscan::run,
         keep_shared: None,
@@ -74,7 +74,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "type-coverage",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: type_coverage::detect,
         run: type_coverage::run,
         keep_shared: None,
@@ -82,7 +82,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "shellcheck",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: shellcheck::detect,
         run: shellcheck::run,
         keep_shared: None,
@@ -90,7 +90,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "actionlint",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: actionlint::detect,
         run: actionlint::run,
         keep_shared: None,
@@ -98,7 +98,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "typos",
         scope: CheckerScope::Project,
-        selected: false,
+        fast: false,
         detect: typos::detect,
         run: typos::run,
         keep_shared: None,
@@ -106,7 +106,7 @@ pub static CHECKERS: &[Checker] = &[
     Checker {
         id: "diff-shape",
         scope: CheckerScope::Files,
-        selected: false,
+        fast: false,
         detect: diff_shape::detect,
         run: diff_shape::run,
         keep_shared: None,

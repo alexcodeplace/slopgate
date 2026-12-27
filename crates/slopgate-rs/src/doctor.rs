@@ -18,7 +18,7 @@ pub fn capabilities() -> Value {
             {"id":"regex","analysis":"line-scoped text policy","maxSourceBytes":slopgate_core::regex_engine::MAX_SOURCE_BYTES,"maxLineBytes":slopgate_core::regex_engine::MAX_LINE_BYTES},
             {"id":"ast","analysis":"structural matching; parser/rule coverage is reported by the selected ast-grep executable, not inferred from file discovery"}
         ],
-        "builtInAdapters":CHECKERS.iter().map(|checker|json!({"id":checker.id,"scope":checker.scope,"tier":"commit"})).collect::<Vec<_>>(),
+        "builtInAdapters":CHECKERS.iter().map(|checker|json!({"id":checker.id,"scope":checker.scope,"tier":if checker.fast {"fast"} else {"commit"}})).collect::<Vec<_>>(),
         "externalProtocol":{"version":slopgate_core::protocol::PROTOCOL_VERSION,"transport":"bounded JSON stdin/stdout","defaultRequired":true,"defaultScope":"project","sandboxed":false},
         "exitCodes":{"pass":0,"policyFindings":1,"incomplete":2},
         "cache":{"externalResults":false,"toolOwnedIncrementalState":true},

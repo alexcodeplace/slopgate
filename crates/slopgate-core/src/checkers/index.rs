@@ -30,7 +30,6 @@ pub enum CheckerScope {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CheckerRunOpts<'a> {
-    /// The selected files, or nothing when the checker has to find its whole scope itself.
     pub files: Option<&'a [String]>,
     pub mode: &'a str,
     /// The fast tier, where a checker must not load a project.
@@ -45,10 +44,8 @@ pub type KeepShared = fn(&[Violation], Vec<Violation>) -> Vec<Violation>;
 pub struct Checker {
     pub id: &'static str,
     pub scope: CheckerScope,
-    /// Whether the selected files alone are enough for it when one file or a commit is
-    /// checked. It then also runs in the fast tier. A scan of the repository in the commit
-    /// tier always reads the whole scope.
-    pub selected: bool,
+    /// Whether it also runs in the fast tier.
+    pub fast: bool,
     pub detect: fn(&ResolvedConfig, &Value) -> DetectResult,
     pub run: fn(&ResolvedConfig, &Value, CheckerRunOpts<'_>) -> CheckerRunResult,
     pub keep_shared: Option<KeepShared>,

@@ -9,7 +9,7 @@ use crate::checkers::index::{CheckerRunOpts, CheckerRunResult, DetectResult};
 use crate::checkers::shared::{local_bin, run_tool_with_variables, source_line, truncate_chars};
 use serde_json::{json, Map, Value};
 use slopgate_core::config::ResolvedConfig;
-use slopgate_core::enumerate::{is_test_file, list_source_files, EnumerateCtx, EnumerateMode};
+use slopgate_core::enumerate::is_test_file;
 use slopgate_core::process::MAX_FILE_ARGUMENT_BYTES;
 use slopgate_core::report::Violation;
 use slopgate_core::temp::with_temp_dir;
@@ -220,10 +220,7 @@ fn check(
         .ok_or("configured checker executable disappeared before execution")?;
     let enabled = enabled_rules(cfg)?;
     let with_types = !opts.fast && local_bin(repo, "tsgolint").is_some();
-    let mut files = match opts.files {
-        Some(files) => files.to_vec(),
-        None => list_source_files(&EnumerateCtx::from(config), EnumerateMode::Walk)?,
-    };
+    let mut files = opts.files.unwrap_or_default().to_vec();
     files.retain(|file| reads(file));
     if files.is_empty() {
         return Ok(CheckerRunResult {
@@ -486,30 +483,6 @@ mod tests {
             split.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
             [2, 2, 1]
         );
-    }
-
-    #[test]
-    fn a_version_that_hides_findings_or_cannot_be_read_is_too_old() {
-        let repo = tempfile::tempdir().unwrap();
-        assert!(installed_version(repo.path()) < Some(OLDEST_VERSION));
-        fs::create_dir_all(repo.path().join("node_modules/oxlint")).unwrap();
-        for (version, new_enough) in [
-            ("1.9.0", false),
-            ("1.75.0", false),
-            ("1.76.0", true),
-            ("1.99.0", true),
-            ("2.0.0-beta.1", true),
-            ("next", false),
-        ] {
-            let package = json!({ "version": version }).to_string();
-            fs::write(
-                repo.path().join("node_modules/oxlint/package.json"),
-                package,
-            )
-            .unwrap();
-            let found = installed_version(repo.path());
-            assert_eq!(found >= Some(OLDEST_VERSION), new_enough, "{version}");
-        }
     }
 
     #[test]
