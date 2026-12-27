@@ -2,8 +2,9 @@
 //! own files, so that a check cannot be weakened beside the reviewed configuration.
 //!
 //! An edit is read without types, because loading a project costs more than an edit may take.
-//! A commit reads its files with types, and a scan of the repository every source file below
-//! the roots, because a changed type breaks files that did not change (ADR 0014).
+//! A commit reads its files with types, unless the project leaves types to the repository. A
+//! scan of the repository reads every source file below the roots with types, because a
+//! changed type breaks files that did not change (ADR 0014).
 
 use crate::checkers::index::{CheckerRunOpts, CheckerRunResult, DetectResult};
 use crate::checkers::shared::{local_bin, run_tool_with_variables, source_line, truncate_chars};
@@ -144,6 +145,15 @@ fn enabled_rules(cfg: &Value) -> Result<HashMap<&str, &str>, String> {
     Ok(enabled)
 }
 
+/// Whether a commit leaves types to the scan of the repository.
+fn commit_waits(cfg: &Value) -> Result<bool, String> {
+    match cfg.get("types").map(Value::as_str) {
+        None | Some(Some("commit")) => Ok(false),
+        Some(Some("repository")) => Ok(true),
+        _ => Err("types in [checkers.oxlint] is \"commit\" or \"repository\"".into()),
+    }
+}
+
 fn tool_configuration(cfg: &Value) -> Value {
     let rules = cfg.get("rules").cloned().unwrap_or(Value::Null);
     let plugins: BTreeSet<&str> = rules
@@ -191,7 +201,7 @@ pub fn detect(config: &ResolvedConfig, cfg: &Value) -> DetectResult {
     } else if installed_version(repo) < Some(OLDEST_VERSION) {
         Some("needs oxlint 1.76 or newer; older versions can be silent about what they found with types".to_string())
     } else {
-        enabled_rules(cfg).err()
+        enabled_rules(cfg).and(commit_waits(cfg)).err()
     };
     DetectResult {
         available: reason.is_none(),
@@ -219,7 +229,9 @@ fn check(
     let binary = local_bin(repo, "oxlint")
         .ok_or("configured checker executable disappeared before execution")?;
     let enabled = enabled_rules(cfg)?;
-    let with_types = !opts.fast && local_bin(repo, "tsgolint").is_some();
+    let commit_waits = commit_waits(cfg)?;
+    let types_wait = opts.fast || (commit_waits && opts.mode != "full");
+    let with_types = !types_wait && local_bin(repo, "tsgolint").is_some();
     let mut files = opts.files.unwrap_or_default().to_vec();
     files.retain(|file| reads(file));
     if files.is_empty() {
@@ -255,7 +267,12 @@ fn check(
                 let output =
                     run_tool_with_variables(&binary, &args, Some(repo), Some(timeout), &variables);
                 if !output.ok {
-                    return Err(output.error.unwrap_or_else(|| "did not start".into()));
+                    let error = output.error.unwrap_or_else(|| "did not start".into());
+                    return Err(if error.contains("output exceeds") {
+                        format!("{error}; oxlint has more to report than fits, so nothing it found is shown; read it in parts, with fewer rules or fewer roots at a time")
+                    } else {
+                        error
+                    });
                 }
                 // oxlint explains a wrong configuration or a missing tool in plain text.
                 let report: Value = serde_json::from_str(&output.stdout).map_err(|_| {
@@ -286,9 +303,14 @@ fn check(
     let ran = reports.iter().map(|(_, rules)| *rules).min().unwrap_or(0);
     if ran < enabled.len() {
         let missing = enabled.len() - ran;
-        if opts.fast {
+        if types_wait {
+            let scan = if commit_waits {
+                "repository scan of the commit tier"
+            } else {
+                "commit tier"
+            };
             result.warnings.push(format!(
-                "{missing} of {} rules need types and run in the commit tier",
+                "{missing} of {} rules need types and run in the {scan}",
                 enabled.len()
             ));
         } else {
@@ -396,6 +418,8 @@ pub fn keep_shared(own: &[Violation], mut shared: Vec<Violation>) -> Vec<Violati
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::checkers::shared::run_tool;
 
     #[test]
     fn a_report_names_what_was_found_and_what_was_not_checked() {
@@ -500,6 +524,86 @@ mod tests {
             ("/* eslint-disable */", vec![]),
         ] {
             assert_eq!(disabled_at(source), lines, "{source:?}");
+        }
+    }
+
+    /// Checks one file with a stand-in for oxlint that writes down its arguments and then
+    /// answers with `report`, and returns the result beside whether types were asked for.
+    #[cfg(unix)]
+    fn answer(types: &str, mode: &str, fast: bool, report: &str) -> (CheckerRunResult, bool) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let bin = repo.join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("tsgolint"), "").unwrap();
+        fs::write(repo.join("a.ts"), "let a: any;\n").unwrap();
+        // A file that this process wrote is busy while another test starts a process.
+        let script = format!("#!/bin/sh\necho \"$*\" >arguments\n{report}\n");
+        let install = "printf %s \"$1\" >oxlint && chmod +x oxlint";
+        let written = run_tool(
+            Path::new("sh"),
+            &["-c", install, "sh", &script],
+            Some(&bin),
+            None,
+        );
+        assert_eq!(written.status, Some(0), "{written:?}");
+        let text = format!(
+            "roots = []\n[checkers.oxlint]\n{types}\n[checkers.oxlint.rules]\n\
+             \"typescript/no-explicit-any\" = \"error\"\n\
+             \"typescript/no-floating-promises\" = \"error\"\n"
+        );
+        let config =
+            slopgate_core::config::resolve_config_text_at(&text, &repo.join(".slopgate"), repo)
+                .unwrap();
+        let opts = CheckerRunOpts {
+            files: Some(&["a.ts".into()]),
+            mode,
+            fast,
+        };
+        let result = run(&config, &config.checkers["oxlint"], opts);
+        let arguments = fs::read_to_string(repo.join("arguments")).unwrap_or_default();
+        (result, arguments.contains("--type-aware"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_chooses_whether_a_commit_reads_types() {
+        let report = r#"case "$*" in *--type-aware*) rules=2 ;; *) rules=1 ;; esac
+echo "{\"diagnostics\":[],\"number_of_files\":1,\"number_of_rules\":$rules}""#;
+        let commit = "1 of 2 rules need types and run in the commit tier";
+        let repository =
+            "1 of 2 rules need types and run in the repository scan of the commit tier";
+        for (types, mode, fast, waiting) in [
+            ("", "file", true, Some(commit)),
+            ("", "staged", false, None),
+            ("types = \"commit\"", "staged", false, None),
+            ("types = \"repository\"", "file", true, Some(repository)),
+            ("types = \"repository\"", "file", false, Some(repository)),
+            ("types = \"repository\"", "staged", false, Some(repository)),
+            ("types = \"repository\"", "full", false, None),
+        ] {
+            let (result, typed) = answer(types, mode, fast, report);
+            assert_eq!(result.errors, [""; 0], "{types} {mode}");
+            assert_eq!(result.warnings, Vec::from_iter(waiting), "{types} {mode}");
+            assert_eq!(typed, waiting.is_none(), "{types} {mode}");
+        }
+        for wrong in ["types = \"never\"", "types = false"] {
+            let (result, _) = answer(wrong, "staged", false, report);
+            assert!(result.errors[0].contains("\"repository\""), "{result:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_that_does_not_fit_says_how_to_read_it() {
+        let report = "head -c 9000000 /dev/zero | tr '\\0' ' '";
+        let (result, _) = answer("", "full", false, report);
+        assert!(result.violations.is_empty(), "{result:?}");
+        let [error] = result.errors.as_slice() else {
+            panic!("{:?}", result.errors);
+        };
+        for said in ["output exceeds", "nothing it found is shown", "fewer rules"] {
+            assert!(error.contains(said), "{error}");
         }
     }
 
