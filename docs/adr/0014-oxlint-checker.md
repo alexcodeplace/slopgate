@@ -6,7 +6,7 @@
 
 The rules stand in `[checkers.oxlint.rules]` and are passed on as they are. oxlint's own configuration files are not read, so that a check cannot be weakened beside the reviewed configuration. The adapter compares what oxlint says it did with what was asked. These cases are incomplete, not clean: no executable, a version below 1.76, no rule, an unknown rule, fewer files or rules than asked, and a message without a rule, such as a syntax error. What oxlint did find is still reported beside such an error.
 
-A report above the output limit of 8 MB, some 25,000 findings, is incomplete too. A cut report is not shown as if it were whole; the error says to read it in parts, with fewer rules or roots. No shorter format of oxlint keeps the counts that the adapter compares.
+A report above the output limit of 8 MB, some 20,000 findings, is incomplete too. A cut report is not shown as if it were whole; the error says to read it in parts, with fewer rules or roots. No shorter format of oxlint keeps the counts that the adapter compares.
 
 **Versions below 1.76 are refused.** Called with `--no-ignore` they drop every finding with types and still count these rules as run. The version is read from the package in `node_modules`, which starts no process.
 
